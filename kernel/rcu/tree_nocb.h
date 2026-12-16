@@ -103,7 +103,6 @@ static void rcu_nocb_bypass_lock(struct rcu_data *rdp)
 	 * Contention expected only when local enqueue collide with
 	 * remote flush from kthreads.
 	 */
-	WARN_ON_ONCE(smp_processor_id() != rdp->cpu);
 	raw_spin_lock(&rdp->nocb_bypass_lock);
 }
 
@@ -494,6 +493,7 @@ static bool rcu_nocb_try_bypass(struct rcu_data *rdp, struct rcu_head *rhp,
 	// We need to use the bypass.
 	rcu_nocb_bypass_lock(rdp);
 	ncbs = rcu_cblist_n_cbs(&rdp->nocb_bypass);
+	bypass_is_lazy = (ncbs == READ_ONCE(rdp->lazy_len));
 	rcu_segcblist_inc_len(&rdp->cblist); /* Must precede enqueue. */
 	rcu_cblist_enqueue(&rdp->nocb_bypass, rhp);
 
@@ -605,6 +605,11 @@ static void __call_rcu_nocb_wake(struct rcu_data *rdp, bool was_alldone,
 			rcu_nocb_unlock_irqrestore(rdp, flags);
 			trace_rcu_nocb_wake(rcu_state.name, rdp->cpu, TPS("WakeNot"));
 		}
+	} else if (READ_ONCE(rdp->nocb_gp_rdp->nocb_defer_wakeup) == RCU_NOCB_WAKE_LAZY &&
+		   bypass_len != lazy_len) {
+		rcu_nocb_unlock_irqrestore(rdp, flags);
+		wake_nocb_gp_defer(rdp, RCU_NOCB_WAKE_BYPASS,
+				   TPS("WakeLazyOverride"));
 	} else {
 		rcu_nocb_unlock_irqrestore(rdp, flags);
 		trace_rcu_nocb_wake(rcu_state.name, rdp->cpu, TPS("WakeNot"));
@@ -1371,9 +1376,8 @@ lazy_rcu_shrink_scan(struct shrinker *shrink, struct shrink_control *sc)
 		rcu_nocb_try_flush_bypass(rdp, jiffies);
 		rcu_nocb_unlock_irqrestore(rdp, flags);
 		wake_nocb_gp(rdp, false);
-		sc->nr_to_scan -= _count;
 		count += _count;
-		if (sc->nr_to_scan <= 0)
+		if (count >= sc->nr_to_scan)
 			break;
 	}
 
