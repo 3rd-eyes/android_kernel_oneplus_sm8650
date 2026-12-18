@@ -268,13 +268,13 @@ static int lz4_compress_pages(struct compress_ctx *cc)
 	int len = -EINVAL;
 	unsigned char level = F2FS_I(cc->inode)->i_compress_level;
 
-	if (!level)
-		len = LZ4_compress_default(cc->rbuf, cc->cbuf->cdata, cc->rlen,
-						cc->clen, cc->private);
+		if (!level)
+		len = LZ4_compress_fast_extState(cc->private, cc->rbuf, cc->cbuf->cdata,
+						 cc->rlen, cc->clen, 1);
 #ifdef CONFIG_F2FS_FS_LZ4HC
 	else
-		len = LZ4_compress_HC(cc->rbuf, cc->cbuf->cdata, cc->rlen,
-					cc->clen, level, cc->private);
+		len = LZ4_compress_HC_extStateHC(cc->private, cc->rbuf, cc->cbuf->cdata,
+						 cc->rlen, cc->clen, level);
 #endif
 	if (len < 0)
 		return len;
