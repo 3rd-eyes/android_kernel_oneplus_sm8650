@@ -6,6 +6,7 @@
  */
 
 #include <linux/mm.h>
+#include <linux/memcomp.h>
 #include <linux/sched/signal.h>
 #include <linux/pagemap.h>
 #include <linux/rmap.h>
@@ -1149,6 +1150,7 @@ static long move_pages_ptes(struct mm_struct *mm, pmd_t *dst_pmd, pmd_t *src_pmd
 			    unsigned long dst_addr, unsigned long src_addr,
 			    unsigned long len, __u64 mode)
 {
+	struct memcomp_ref move_ref = { };
 	swp_entry_t entry;
 	struct swap_info_struct *si = NULL;
 	pte_t orig_src_pte, orig_dst_pte;
@@ -1316,7 +1318,47 @@ retry:
 		struct folio *folio = NULL;
 
 		entry = pte_to_swp_entry(orig_src_pte);
-		if (non_swap_entry(entry)) {
+		if (is_memcomp_entry(entry)) {
+			unsigned long token = swp_offset(entry);
+
+			if (!pte_swp_exclusive(orig_src_pte)) {
+				ret = -EBUSY;
+				goto out;
+			}
+
+			/*
+			 * A nonresident token can move with its PTE. Pin it across
+			 * retry so its identifier cannot be recycled. Token zero is
+			 * a pure value and has no backing slot to pin.
+			 */
+			if (token && (!move_ref.slot || move_ref.token != token)) {
+				struct vm_fault vmf = {
+					.vma = src_vma,
+					.address = src_addr,
+					.pgoff = linear_page_index(src_vma, src_addr),
+					.pmd = src_pmd,
+					.orig_pte = orig_src_pte,
+				};
+				int resident;
+
+				pte_unmap(src_pte);
+				pte_unmap(dst_pte);
+				src_pte = dst_pte = NULL;
+				memcomp_entry_resident_put(&move_ref);
+				resident = memcomp_entry_resident_get(token, &move_ref);
+				if (resident < 0 || !move_ref.slot) {
+					ret = resident < 0 ? resident : -EAGAIN;
+					goto out;
+				}
+				if (resident) {
+					/* Restore at the old rmap address before moving. */
+					ret = memcomp_restore_resident(&vmf, &move_ref);
+					if (ret)
+						goto out;
+				}
+				goto retry;
+			}
+		} else if (non_swap_entry(entry)) {
 			if (is_migration_entry(entry)) {
 				pte_unmap(src_pte);
 				pte_unmap(dst_pte);
@@ -1378,6 +1420,7 @@ retry:
 	}
 
 out:
+	memcomp_entry_resident_put(&move_ref);
 	if (src_folio) {
 		folio_unlock(src_folio);
 		folio_put(src_folio);

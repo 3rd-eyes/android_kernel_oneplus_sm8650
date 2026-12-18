@@ -18,6 +18,7 @@
 #include <linux/gfp.h>
 #include <linux/kernel_stat.h>
 #include <linux/swap.h>
+#include <linux/memcomp.h>
 #include <linux/pagemap.h>
 #include <linux/init.h>
 #include <linux/highmem.h>
@@ -570,6 +571,8 @@ static inline bool can_reclaim_anon_pages(struct mem_cgroup *memcg,
 					  int nid,
 					  struct scan_control *sc)
 {
+	if (memcomp_available())
+		return true;
 	if (memcg == NULL) {
 		/*
 		 * For non-memcg reclaim, is there
@@ -1713,6 +1716,7 @@ retry:
 		struct address_space *mapping;
 		struct folio *folio;
 		enum folio_references references = FOLIOREF_RECLAIM;
+		struct memcomp_reclaim_ctx *mc_ctx = NULL;
 		bool dirty, writeback;
 		unsigned int nr_pages;
 		bool activate = false;
@@ -1909,7 +1913,29 @@ retry:
 								folio_list))
 						goto activate_locked;
 				}
-				if (!add_to_swap(folio)) {
+				if (folio_test_large(folio) && memcomp_available() &&
+				    total_swap_pages == 0) {
+					if (split_folio_to_list(folio, folio_list))
+						goto activate_locked;
+					if (nr_pages > 1 && !folio_test_large(folio)) {
+						sc->nr_scanned -= (nr_pages - 1);
+						nr_pages = 1;
+					}
+				}
+				if (!folio_test_large(folio) &&
+				    memcomp_available() &&
+				    memcomp_reserve_eligible(folio) &&
+				    !memcomp_folio_incompressible(folio) &&
+				    memcomp_reserve(folio)) {
+					enum memcomp_reclaim_source mc_src =
+						current_is_kswapd() ? MEMCOMP_RECLAIM_KSWAPD :
+								      MEMCOMP_RECLAIM_DIRECT;
+					mc_ctx = memcomp_reclaim_ctx_get(nr_pages, mc_src);
+					if (!mc_ctx) {
+						memcomp_rollback_folio(folio);
+						goto activate_locked;
+					}
+				} else if (!add_to_swap(folio)) {
 					if (!folio_test_large(folio))
 						goto activate_locked_split;
 					/* Fallback to swap normal pages */
@@ -1972,6 +1998,15 @@ retry:
 		 */
 		if (folio_maybe_dma_pinned(folio))
 			goto activate_locked;
+
+		if (folio_memcomp_reserved(folio)) {
+			if (!memcomp_store_after_unmap(folio, &mc_ctx))
+				goto activate_locked;
+			if (!memcomp_release_folio_reclaim(folio, sc->target_mem_cgroup))
+				goto keep_locked;
+			folio_unlock(folio);
+			goto free_it;
+		}
 
 		mapping = folio_mapping(folio);
 		if (folio_test_dirty(folio)) {
@@ -2141,6 +2176,12 @@ activate_locked_split:
 			nr_pages = 1;
 		}
 activate_locked:
+		if (mc_ctx) {
+			memcomp_reclaim_ctx_put(mc_ctx);
+			mc_ctx = NULL;
+		}
+		if (folio_memcomp_reserved(folio))
+			memcomp_rollback_folio(folio);
 		/* Not a candidate for swapping, so reclaim swap space. */
 		if (folio_test_swapcache(folio) &&
 		    (mem_cgroup_swap_full(folio) || folio_test_mlocked(folio)))
@@ -2157,6 +2198,12 @@ activate_locked:
 			count_memcg_folio_events(folio, PGACTIVATE, nr_pages);
 		}
 keep_locked:
+		if (mc_ctx) {
+			memcomp_reclaim_ctx_put(mc_ctx);
+			mc_ctx = NULL;
+		}
+		if (folio_memcomp_reserved(folio))
+			memcomp_rollback_folio(folio);
 		folio_unlock(folio);
 keep:
 		trace_android_vh_adjust_nr_reclaimed(folio, &nr_reclaimed);
@@ -3273,7 +3320,7 @@ static bool can_age_anon_pages(struct pglist_data *pgdat,
 			       struct scan_control *sc)
 {
 	/* Aging the anon LRU is valuable if swap is present: */
-	if (total_swap_pages > 0)
+	if (total_swap_pages > 0 || memcomp_available())
 		return true;
 
 	/* Also valuable if anon pages can be demoted: */
@@ -3343,7 +3390,7 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
 	if (!sc->may_swap)
 		return 0;
 
-	if (!can_demote(pgdat->node_id, sc) &&
+	if (!can_demote(pgdat->node_id, sc) && !memcomp_available() &&
 		mem_cgroup_get_nr_swap_pages(memcg) <= 0)
 		return 0;
 

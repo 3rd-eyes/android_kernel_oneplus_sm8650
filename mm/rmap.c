@@ -58,6 +58,7 @@
 #include <linux/sched/task.h>
 #include <linux/pagemap.h>
 #include <linux/swap.h>
+#include <linux/memcomp.h>
 #include <linux/swapops.h>
 #include <linux/slab.h>
 #include <linux/init.h>
@@ -1660,8 +1661,9 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 			 * Store the swap location in the pte.
 			 * See handle_pte_fault() ...
 			 */
+			bool reserved = folio_memcomp_reserved(folio);
 			if (unlikely(folio_test_swapbacked(folio) !=
-					folio_test_swapcache(folio))) {
+					folio_test_swapcache(folio)) && !reserved) {
 				WARN_ON_ONCE(1);
 				ret = false;
 				/* We have to invalidate as we cleared the pte */
@@ -1715,24 +1717,26 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 				break;
 			}
 
-			if (swap_duplicate(entry) < 0) {
+			if (reserved) {
+				if (!memcomp_entry_get(swp_offset(entry))) {
+					set_pte_at(mm, address, pvmw.pte, pteval);
+					ret = false;
+					page_vma_mapped_walk_done(&pvmw);
+					break;
+				}
+			} else if (swap_duplicate(entry) < 0) {
 				set_pte_at(mm, address, pvmw.pte, pteval);
 				ret = false;
 				page_vma_mapped_walk_done(&pvmw);
 				break;
 			}
-			if (arch_unmap_one(mm, vma, address, pteval) < 0) {
-				swap_free(entry);
-				set_pte_at(mm, address, pvmw.pte, pteval);
-				ret = false;
-				page_vma_mapped_walk_done(&pvmw);
-				break;
-			}
-
-			/* See page_try_share_anon_rmap(): clear PTE first. */
-			if (anon_exclusive &&
-			    page_try_share_anon_rmap(subpage)) {
-				swap_free(entry);
+			/* The PTE was cleared before sharing its exclusive rmap. */
+			if (arch_unmap_one(mm, vma, address, pteval) < 0 ||
+			    (anon_exclusive && page_try_share_anon_rmap(subpage))) {
+				if (reserved)
+					memcomp_invalidate_nr(swp_offset(entry), 1);
+				else
+					swap_free(entry);
 				set_pte_at(mm, address, pvmw.pte, pteval);
 				ret = false;
 				page_vma_mapped_walk_done(&pvmw);

@@ -7,6 +7,7 @@
  */
 
 #include <linux/mman.h>
+#include <linux/memcomp.h>
 #include <linux/pagemap.h>
 #include <linux/syscalls.h>
 #include <linux/mempolicy.h>
@@ -451,7 +452,8 @@ regular_page:
 
 		if (!pte_present(ptent)) {
 			entry = pte_to_swp_entry(ptent);
-			if (!is_migration_entry(entry))
+			/* Only swap-backed entries have a swap count. */
+			if (!non_swap_entry(entry))
 				trace_android_vh_madvise_pageout_swap_entry(entry,
 					swp_swapcount(entry));
 			continue;
@@ -678,7 +680,11 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
 			swp_entry_t entry;
 
 			entry = pte_to_swp_entry(ptent);
-			if (!non_swap_entry(entry)) {
+			if (is_memcomp_entry(entry)) {
+				nr_swap--;
+				memcomp_invalidate_nr(swp_offset(entry), 1);
+				pte_clear_not_present_full(mm, addr, pte, tlb->fullmm);
+			} else if (!non_swap_entry(entry)) {
 				nr_swap--;
 				free_swap_and_cache(entry);
 				pte_clear_not_present_full(mm, addr, pte, tlb->fullmm);

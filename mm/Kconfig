@@ -1277,3 +1277,30 @@ config LOCK_MM_AND_FIND_VMA
 source "mm/damon/Kconfig"
 
 endmenu
+
+config MEMCOMP
+	bool "Compress reclaimed pages in memory (memcomp)"
+	depends on MMU && 64BIT && CRYPTO && SWAP && ZRAM=n && !ZSWAP
+	select ZSMALLOC
+	select CRYPTO_ACOMP2
+	select XXHASH
+	default n
+	help
+	  Enable direct in-memory compression for reclaimed anonymous and
+	  shmem/tmpfs pages.
+
+config MEMCOMP_DEFAULT_COMPRESSOR
+	string "Default compressor for memcomp"
+	depends on MEMCOMP
+	default "lz4"
+	help
+	  Boot compressor, overridable with memcomp.compressor=. After
+	  startup, select lz4 or zstd via /sys/kernel/mm/memcomp/compressor.
+
+config MEMCOMP_DEBUG_STATS
+	bool "Debug statistics for memcomp"
+	depends on MEMCOMP
+	default n
+	help
+	  Collect and export memcomp debug counters beyond the core
+	  stat and compressor attributes.

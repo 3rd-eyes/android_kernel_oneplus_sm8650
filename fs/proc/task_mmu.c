@@ -13,6 +13,7 @@
 #include <linux/mempolicy.h>
 #include <linux/rmap.h>
 #include <linux/swap.h>
+#include <linux/memcomp.h>
 #include <linux/sched/mm.h>
 #include <linux/swapops.h>
 #include <linux/mmu_notifier.h>
@@ -551,11 +552,18 @@ static void smaps_pte_entry(pte_t *pte, unsigned long addr,
 	} else if (is_swap_pte(*pte)) {
 		swp_entry_t swpent = pte_to_swp_entry(*pte);
 
-		if (!non_swap_entry(swpent)) {
+		if (!non_swap_entry(swpent) || is_memcomp_entry(swpent)) {
 			int mapcount;
 
+			if (is_memcomp_entry(swpent)) {
+				if (!memcomp_entry_stat(swp_offset(swpent), NULL, &mapcount))
+					return;
+			} else {
+				mapcount = swp_swapcount(swpent);
+				trace_android_vh_smaps_pte_entry(swpent,
+						&mss->writeback, &mss->same, &mss->huge);
+			}
 			mss->swap += PAGE_SIZE;
-			mapcount = swp_swapcount(swpent);
 			if (mapcount >= 2) {
 				u64 pss_delta = (u64)PAGE_SIZE << PSS_SHIFT;
 
@@ -564,9 +572,6 @@ static void smaps_pte_entry(pte_t *pte, unsigned long addr,
 			} else {
 				mss->swap_pss += (u64)PAGE_SIZE << PSS_SHIFT;
 			}
-			trace_android_vh_smaps_pte_entry(swpent,
-					&mss->writeback,
-					&mss->same, &mss->huge);
 		} else if (is_pfn_swap_entry(swpent)) {
 			if (is_migration_entry(swpent))
 				migration = true;

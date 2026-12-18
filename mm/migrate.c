@@ -16,6 +16,7 @@
 #include <linux/migrate.h>
 #include <linux/export.h>
 #include <linux/swap.h>
+#include <linux/memcomp.h>
 #include <linux/swapops.h>
 #include <linux/pagemap.h>
 #include <linux/buffer_head.h>
@@ -654,10 +655,18 @@ int migrate_folio_extra(struct address_space *mapping, struct folio *dst,
 
 	BUG_ON(folio_test_writeback(src));	/* Writeback must be complete */
 
+	int memcomp_migrated = memcomp_migrate_folio(dst, src);
+
+	if (memcomp_migrated < 0)
+		return memcomp_migrated;
+
 	rc = folio_migrate_mapping(mapping, dst, src, extra_count);
 
-	if (rc != MIGRATEPAGE_SUCCESS)
+	if (rc != MIGRATEPAGE_SUCCESS) {
+		if (memcomp_migrated > 0)
+			memcomp_migrate_folio_rollback(dst, src);
 		return rc;
+	}
 
 	if (mode != MIGRATE_SYNC_NO_COPY)
 		folio_migrate_copy(dst, src);

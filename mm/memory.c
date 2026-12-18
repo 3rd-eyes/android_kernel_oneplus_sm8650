@@ -78,6 +78,7 @@
 #include <linux/ptrace.h>
 #include <linux/vmalloc.h>
 #include <linux/sched/sysctl.h>
+#include <linux/memcomp.h>
 #include <linux/set_memory.h>
 
 #include <trace/events/kmem.h>
@@ -839,6 +840,16 @@ copy_nonpresent_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 			set_pte_at(src_mm, addr, src_pte, pte);
 		}
 		rss[MM_SWAPENTS]++;
+	} else if (is_memcomp_entry(entry)) {
+		if (!memcomp_entry_get(swp_offset(entry))) {
+			VM_WARN_ON_ONCE(1);
+			return -EBUSY;
+		}
+		rss[MM_SWAPENTS]++;
+		if (pte_swp_exclusive(pte)) {
+			pte = pte_swp_clear_exclusive(pte);
+			set_pte_at(src_mm, addr, src_pte, pte);
+		}
 	} else if (is_migration_entry(entry)) {
 		page = pfn_swap_entry_to_page(entry);
 
@@ -1509,6 +1520,11 @@ again:
 				goto skip;
 			if (unlikely(!free_swap_and_cache(entry)))
 				print_bad_pte(vma, addr, ptent, NULL);
+		} else if (is_memcomp_entry(entry)) {
+			if (!should_zap_cows(details))
+				continue;
+			rss[MM_SWAPENTS]--;
+			memcomp_invalidate_nr(swp_offset(entry), 1);
 		} else if (is_migration_entry(entry)) {
 			page = pfn_swap_entry_to_page(entry);
 			if (!should_zap_page(details, page))
@@ -3871,7 +3887,14 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 
 	entry = pte_to_swp_entry(vmf->orig_pte);
 	if (unlikely(non_swap_entry(entry))) {
-		if (is_migration_entry(entry)) {
+		if (is_memcomp_entry(entry)) {
+			if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
+				vma_end_read(vma);
+				ret = VM_FAULT_RETRY;
+				goto out;
+			}
+			ret = memcomp_load(vmf, NULL);
+		} else if (is_migration_entry(entry)) {
 			migration_entry_wait(vma->vm_mm, vmf->pmd,
 					     vmf->address);
 		} else if (is_device_exclusive_entry(entry)) {

@@ -15,6 +15,8 @@
 #include <linux/syscalls.h>
 #include <linux/swap.h>
 #include <linux/swapops.h>
+#include <linux/memcomp.h>
+#include "memcomp/pgtable.h"
 #include <linux/shmem_fs.h>
 #include <linux/hugetlb.h>
 #include <linux/pgtable.h>
@@ -106,9 +108,10 @@ static int mincore_pte_range(pmd_t *pmd, unsigned long addr, unsigned long end,
 	unsigned char *vec = walk->private;
 	int nr = (end - addr) >> PAGE_SHIFT;
 
+map_remaining:
 	ptl = pmd_trans_huge_lock(pmd, vma);
 	if (ptl) {
-		memset(vec, 1, nr);
+		memset(vec, 1, (end - addr) >> PAGE_SHIFT);
 		spin_unlock(ptl);
 		goto out;
 	}
@@ -131,7 +134,26 @@ static int mincore_pte_range(pmd_t *pmd, unsigned long addr, unsigned long end,
 		else { /* pte is a swap entry */
 			swp_entry_t entry = pte_to_swp_entry(pte);
 
-			if (non_swap_entry(entry)) {
+			if (is_memcomp_entry(entry)) {
+				struct memcomp_ref ref = { };
+				unsigned long token = swp_offset(entry);
+				bool pinned, present, stable;
+
+				pinned = !token || memcomp_entry_get_ref(token, &ref);
+				pte_unmap_unlock(ptep, ptl);
+				present = pinned && memcomp_mincore(token);
+				ptep = memcomp_pte_offset_map_lock(walk->mm, pmd, addr, &ptl);
+				stable = ptep && pte_same(ptep_get(ptep), pte);
+				if (!stable) {
+					if (ptep)
+						pte_unmap_unlock(ptep, ptl);
+					memcomp_entry_put_ref(&ref);
+					goto map_remaining;
+				}
+				/* The unchanged PTE still owns a reference. */
+				memcomp_entry_put_ref(&ref);
+				*vec = present;
+			} else if (non_swap_entry(entry)) {
 				/*
 				 * migration or hwpoison entries are always
 				 * uptodate
