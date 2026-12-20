@@ -12,6 +12,7 @@
 #include <linux/net.h>
 #include <linux/vmalloc.h>
 #include <linux/zstd.h>
+#include <crypto/internal/zstd-internal.h>
 #include <crypto/internal/scompress.h>
 
 
@@ -166,6 +167,35 @@ static int __zstd_compress(const u8 *src, unsigned int slen,
 	return 0;
 }
 
+#if IS_BUILTIN(CONFIG_CRYPTO_ZSTD) && defined(CONFIG_MEMCOMP)
+struct zstd_ctx *zstd_encoder_alloc(void)
+{
+	struct zstd_ctx *ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	int ret;
+
+	if (!ctx)
+		return ERR_PTR(-ENOMEM);
+	ret = zstd_comp_init(ctx);
+	if (ret) {
+		kfree(ctx);
+		return ERR_PTR(ret);
+	}
+	return ctx;
+}
+
+void zstd_encoder_free(struct zstd_ctx *ctx)
+{
+	zstd_comp_exit(ctx);
+	kfree_sensitive(ctx);
+}
+
+int zstd_encoder_compress(struct zstd_ctx *ctx, const u8 *src,
+			  unsigned int slen, u8 *dst, unsigned int *dlen)
+{
+	return __zstd_compress(src, slen, dst, dlen, ctx);
+}
+#endif
+
 static int zstd_compress(struct crypto_tfm *tfm, const u8 *src,
 			 unsigned int slen, u8 *dst, unsigned int *dlen)
 {
@@ -193,6 +223,35 @@ static int __zstd_decompress(const u8 *src, unsigned int slen,
 	*dlen = out_len;
 	return 0;
 }
+
+#if IS_BUILTIN(CONFIG_CRYPTO_ZSTD) && defined(CONFIG_MEMCOMP)
+struct zstd_ctx *zstd_decoder_alloc(void)
+{
+	struct zstd_ctx *ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	int ret;
+
+	if (!ctx)
+		return ERR_PTR(-ENOMEM);
+	ret = zstd_decomp_init(ctx);
+	if (ret) {
+		kfree(ctx);
+		return ERR_PTR(ret);
+	}
+	return ctx;
+}
+
+void zstd_decoder_free(struct zstd_ctx *ctx)
+{
+	zstd_decomp_exit(ctx);
+	kfree_sensitive(ctx);
+}
+
+int zstd_decoder_decompress(struct zstd_ctx *ctx, const u8 *src,
+			    unsigned int slen, u8 *dst, unsigned int *dlen)
+{
+	return __zstd_decompress(src, slen, dst, dlen, ctx);
+}
+#endif
 
 static int zstd_decompress(struct crypto_tfm *tfm, const u8 *src,
 			   unsigned int slen, u8 *dst, unsigned int *dlen)
