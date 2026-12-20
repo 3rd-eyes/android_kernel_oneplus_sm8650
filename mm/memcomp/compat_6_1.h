@@ -93,11 +93,37 @@ static inline int mem_cgroup_memcomp_charge(struct folio *folio, struct mm_struc
 static inline int mem_cgroup_memcomp_id_get_checked(struct folio *folio, u16 *id) { *id = 0; return 0; }
 static inline bool mem_cgroup_memcomp_id_get_ref(u16 id) { return true; }
 static inline void mem_cgroup_memcomp_id_put(u16 id) {}
-static inline void *workingset_memcomp_eviction(struct folio *folio, struct mem_cgroup *target_memcg) { return NULL; }
+extern void swap_readpage(struct page *page, bool synchronous, struct swap_iocb **plug);
+static inline void *workingset_memcomp_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
+{
+	return workingset_eviction(folio, target_memcg);
+}
 static inline void swap_memcomp_transport_set(struct swap_info_struct *si, bool enabled) {}
-static inline void swap_read_folio_memcomp(struct folio *folio, void *plug) {}
-static inline struct shrinker *shrinker_alloc(unsigned int flags, const char *fmt, ...) { return kzalloc(sizeof(struct shrinker), GFP_KERNEL); }
-static inline void shrinker_register(struct shrinker *shrinker) { if (shrinker) register_shrinker(shrinker, "memcomp"); }
-static inline void shrinker_free(struct shrinker *shrinker) { if (shrinker) { unregister_shrinker(shrinker); kfree(shrinker); } }
+static inline void swap_read_folio_memcomp(struct folio *folio, void *plug)
+{
+	swap_readpage(&folio->page, false, (struct swap_iocb **)plug);
+}
+static inline struct shrinker *shrinker_alloc(unsigned int flags, const char *fmt, ...)
+{
+	struct shrinker *s = kzalloc(sizeof(struct shrinker), GFP_KERNEL);
+	if (s) {
+		s->flags = flags;
+		s->seeks = DEFAULT_SEEKS;
+	}
+	return s;
+}
+static inline void shrinker_register(struct shrinker *shrinker)
+{
+	if (shrinker)
+		register_shrinker(shrinker, "memcomp");
+}
+static inline void shrinker_free(struct shrinker *shrinker)
+{
+	if (!shrinker)
+		return;
+	if (shrinker->flags & SHRINKER_REGISTERED)
+		unregister_shrinker(shrinker);
+	kfree(shrinker);
+}
 
 #endif /* _MM_MEMCOMP_COMPAT_6_1_H */

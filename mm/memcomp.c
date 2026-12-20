@@ -2031,7 +2031,7 @@ memcomp_comp_ctx_background(enum memcomp_payload_mode mode,
  */
 static bool memcomp_driver_is_zstd(const char *driver)
 {
-	return !strcmp(driver, "zstd-generic");
+	return !strcmp(driver, "zstd-generic") || !strcmp(driver, "lz4-generic");
 }
 
 static bool
@@ -3413,6 +3413,30 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 		timing_outcome = MEMCOMP_COMPRESS_TIMING_COMPRESSIBLE;
 	memcomp_compress_timing_account(timing, compress_timing,
 					timing_outcome);
+	if (!precomp && codec == MEMCOMP_CODEC_LZ4 &&
+	    (ret || raw_reason != MEMCOMP_RAW_NONE) &&
+	    smp_load_acquire(&memcomp_codecs[MEMCOMP_CODEC_ZSTD].ready)) {
+		unsigned int ctx_idx = ctx - memcomp_comp_ctxs;
+		struct crypto_comp *zstd_tfm = memcomp_codecs[MEMCOMP_CODEC_ZSTD].enc[ctx_idx];
+
+		if (zstd_tfm && (!staging ||
+		    !strcmp(crypto_tfm_alg_driver_name(crypto_comp_tfm(zstd_tfm)), "zstd-generic"))) {
+			unsigned int zstd_len = MEMCOMP_MAX_COMPRESSED_SIZE;
+			int zstd_ret = crypto_comp_compress(zstd_tfm, src, src_len,
+							    compressed, &zstd_len);
+			zstd_ret = memcomp_compress_result(zstd_ret, &zstd_len, src_len);
+			if (!zstd_ret) {
+				enum memcomp_raw_reason zstd_reason =
+					memcomp_payload_raw_reason(zstd_len, src_len, huge_class_size);
+				if (zstd_reason == MEMCOMP_RAW_NONE) {
+					ret = 0;
+					dst_len = zstd_len;
+					raw_reason = MEMCOMP_RAW_NONE;
+					codec = MEMCOMP_CODEC_ZSTD;
+				}
+			}
+		}
+	}
 	if (staging) {
 		memcomp_detach_reclaim_ctx(ctxp, staging);
 		timing = &staging->timing;
@@ -5253,6 +5277,37 @@ static int memcomp_alloc_decoders(enum memcomp_codec_id id)
 	return 0;
 }
 
+static int memcomp_prepare_codec(enum memcomp_codec_id id)
+{
+	struct memcomp_codec *codec = &memcomp_codecs[id];
+	int i, ret;
+
+	if (smp_load_acquire(&codec->ready))
+		return 0;
+
+	for (i = 0; i < memcomp_nr_comp_ctxs; i++) {
+		struct crypto_comp *tfm;
+
+		tfm = crypto_alloc_comp(codec->name, 0, 0);
+		if (IS_ERR(tfm)) {
+			ret = PTR_ERR(tfm);
+			goto discard;
+		}
+		codec->enc[i] = tfm;
+	}
+	ret = memcomp_alloc_decoders(id);
+	if (ret)
+		goto discard;
+
+	memcomp_async_init(id);
+	smp_store_release(&codec->ready, true);
+	return 0;
+
+discard:
+	memcomp_discard_codec(id);
+	return ret;
+}
+
 static void memcomp_destroy_pools(void)
 {
 	int i;
@@ -5414,6 +5469,19 @@ static int memcomp_start(void)
 	}
 	memcomp_async_init(id);
 	smp_store_release(&codec->ready, true);
+
+	if (id == MEMCOMP_CODEC_LZ4) {
+		if (memcomp_prepare_codec(MEMCOMP_CODEC_ZSTD))
+			pr_warn("secondary codec zstd unavailable, running lz4-only\n");
+		else
+			pr_info("secondary fallback codec zstd ready\n");
+	} else if (id == MEMCOMP_CODEC_ZSTD) {
+		if (memcomp_prepare_codec(MEMCOMP_CODEC_LZ4))
+			pr_warn("secondary codec lz4 unavailable\n");
+		else
+			pr_info("secondary codec lz4 ready\n");
+	}
+
 	smp_store_release(&memcomp_active_codec, id);
 	/* Make every initialized resource visible before enabling callers. */
 	smp_store_release(&memcomp_enabled, true);
@@ -5583,8 +5651,7 @@ static ssize_t compressor_store(struct kobject *kobj,
 {
 	size_t len = count;
 	enum memcomp_codec_id id;
-	struct memcomp_codec *codec;
-	int i, ret = 0;
+	int ret = 0;
 
 	if (len && buf[len - 1] == '\n')
 		len--;
@@ -5602,32 +5669,13 @@ static ssize_t compressor_store(struct kobject *kobj,
 	}
 	if (id == memcomp_active_codec)
 		goto out;
-	codec = &memcomp_codecs[id];
-	if (!codec->ready) {
-		for (i = 0; i < memcomp_nr_comp_ctxs; i++) {
-			struct crypto_comp *tfm;
-
-			tfm = crypto_alloc_comp(codec->name, 0, 0);
-
-			if (IS_ERR(tfm)) {
-				ret = PTR_ERR(tfm);
-				goto discard;
-			}
-			codec->enc[i] = tfm;
-		}
-		ret = memcomp_alloc_decoders(id);
-		if (ret)
-			goto discard;
-		smp_store_release(&codec->ready, true);
-	}
-	memcomp_async_init(id);
+	ret = memcomp_prepare_codec(id);
+	if (ret)
+		goto out;
 	smp_store_release(&memcomp_active_codec, id);
 out:
 	mutex_unlock(&memcomp_select_lock);
 	return ret ? (ssize_t)ret : (ssize_t)count;
-discard:
-	memcomp_discard_codec(id);
-	goto out;
 }
 
 #ifdef CONFIG_MEMCOMP_DEBUG_STATS
