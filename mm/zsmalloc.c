@@ -1315,6 +1315,68 @@ void zs_unmap_object(struct zs_pool *pool, unsigned long handle)
 EXPORT_SYMBOL_GPL(zs_unmap_object);
 
 /**
+ * zs_obj_write - write data directly into an allocated object
+ * @pool: pool the object belongs to
+ * @handle: handle returned by zs_malloc()
+ * @handle_mem: source buffer
+ * @mem_len: number of bytes to write
+ *
+ * This avoids the per-CPU mapping buffer used by zs_map_object() for
+ * objects that span two pages. The caller must have exclusive access
+ * to the object for the duration of the call.
+ */
+void zs_obj_write(struct zs_pool *pool, unsigned long handle,
+		  const void *handle_mem, size_t mem_len)
+{
+	struct zspage *zspage;
+	struct page *page;
+	unsigned long obj, off;
+	unsigned int obj_idx;
+	struct size_class *class;
+	void *dst;
+	size_t first;
+
+	spin_lock(&pool->lock);
+	obj = handle_to_obj(handle);
+	obj_to_location(obj, &page, &obj_idx);
+	zspage = get_zspage(page);
+
+	migrate_read_lock(zspage);
+	spin_unlock(&pool->lock);
+
+	class = zspage_class(pool, zspage);
+	off = (class->size * obj_idx) & ~PAGE_MASK;
+
+	if (ZsHugePage(zspage) || off + class->size <= PAGE_SIZE) {
+		if (!ZsHugePage(zspage))
+			off += ZS_HANDLE_SIZE;
+		dst = kmap_local_page(page);
+		memcpy(dst + off, handle_mem, mem_len);
+		kunmap_local(dst);
+		goto out;
+	}
+
+	off += ZS_HANDLE_SIZE;
+	first = min_t(size_t, mem_len, PAGE_SIZE - off);
+
+	dst = kmap_local_page(page);
+	memcpy(dst + off, handle_mem, first);
+	kunmap_local(dst);
+
+	if (first == mem_len)
+		goto out;
+
+	page = get_next_page(page);
+	BUG_ON(!page);
+	dst = kmap_local_page(page);
+	memcpy(dst, handle_mem + first, mem_len - first);
+	kunmap_local(dst);
+
+out:
+	migrate_read_unlock(zspage);
+}
+
+/**
  * zs_huge_class_size() - Returns the size (in bytes) of the first huge
  *                        zsmalloc &size_class.
  * @pool: zsmalloc pool to use
