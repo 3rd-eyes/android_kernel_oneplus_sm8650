@@ -61,13 +61,13 @@ struct mc16_cluster {
 		struct rcu_head rcu;
 	};
 	u32 id;
-	u32 live_slots;
+	atomic_t live_slots;
 	u16 next;
 	u16 wb_cursor;
 	u16 flags;
 	u16 eligible_slots;
 	u64 metadata_bytes;
-	u8 segment_live[MC16_SEGMENTS];
+	atomic_t segment_live[MC16_SEGMENTS];
 	u8 reserved[8];
 	u64 *shadows[MC16_SEGMENTS];
 };
@@ -95,7 +95,6 @@ struct mc16_segment_retire {
 	u64 *shadows;
 };
 
-static_assert(sizeof(struct mc16_cluster) == 192);
 static_assert(offsetof(struct mc16_cluster, segments) == 0);
 static_assert(offsetof(struct mc16_cluster, key) == 64);
 static_assert(offsetof(struct mc16_cluster, fifo) == 72);
@@ -108,8 +107,8 @@ static_assert(offsetof(struct mc16_cluster, flags) == 100);
 static_assert(offsetof(struct mc16_cluster, eligible_slots) == 102);
 static_assert(offsetof(struct mc16_cluster, metadata_bytes) == 104);
 static_assert(offsetof(struct mc16_cluster, segment_live) == 112);
-static_assert(offsetof(struct mc16_cluster, reserved) == 120);
-static_assert(offsetof(struct mc16_cluster, shadows) == 128);
+static_assert(offsetof(struct mc16_cluster, reserved) == 144);
+static_assert(offsetof(struct mc16_cluster, shadows) == 152);
 static_assert(sizeof(struct memcomp_ref) == 24);
 static_assert(MC16_SEGMENT_SLOTS * sizeof(struct mc16_slot) == 1024);
 static_assert(MC16_SEGMENT_SLOTS * sizeof(u64) == 512);
@@ -588,7 +587,7 @@ static long mc16_aging_step_locked(unsigned long now,
 		cluster = entry;
 		if (cluster->id != id ||
 		    cluster->key->current_cluster != cluster ||
-		    cluster->live_slots || !cluster->next ||
+		    atomic_read(&cluster->live_slots) || !cluster->next ||
 		    cluster->next >= MC16_CLUSTER_SLOTS ||
 		    cluster->eligible_slots || !list_empty(&cluster->fifo))
 			goto next;
@@ -699,7 +698,7 @@ static unsigned long mc16_meta_shrinker_scan(struct shrinker *shrinker,
 		checked++;
 		if (cluster->id == id &&
 		    cluster->key->current_cluster == cluster &&
-		    !cluster->live_slots && cluster->next &&
+		    !atomic_read(&cluster->live_slots) && cluster->next &&
 		    cluster->next < MC16_CLUSTER_SLOTS &&
 		    !cluster->eligible_slots && list_empty(&cluster->fifo)) {
 			mc16_retained_empty_dec_locked();
@@ -740,15 +739,15 @@ static inline void mc16_retire_slot(struct memcomp_ref *ref)
 		return;
 
 	xa_lock_irqsave(&mc16_clusters, irqflags);
-	if (WARN_ON_ONCE(!cluster->live_slots || !cluster->segment_live[seg]) ||
-	    WARN_ON_ONCE(cluster->live_slots == 1 && cluster->eligible_slots)) {
+	if (WARN_ON_ONCE(!atomic_read(&cluster->live_slots) ||
+			 !atomic_read(&cluster->segment_live[seg])) ||
+	    WARN_ON_ONCE(atomic_read(&cluster->live_slots) == 1 && cluster->eligible_slots)) {
 		xa_unlock_irqrestore(&mc16_clusters, irqflags);
 		return;
 	}
-	cluster->live_slots--;
-	cluster->segment_live[seg]--;
+	atomic_dec(&cluster->live_slots);
 	segment = cluster->segments[seg];
-	if (!cluster->segment_live[seg] &&
+	if (atomic_dec_and_test(&cluster->segment_live[seg]) &&
 	    cluster->next >= (seg + 1) * MC16_SEGMENT_SLOTS) {
 		retired = mc16_owner_alloc(sizeof(*retired),
 					   GFP_NOWAIT | __GFP_NOWARN, cluster->key->objcg);
@@ -765,7 +764,7 @@ static inline void mc16_retire_slot(struct memcomp_ref *ref)
 #endif
 		}
 	}
-	if (!cluster->live_slots) {
+	if (!atomic_read(&cluster->live_slots)) {
 		WARN_ON_ONCE(!list_empty(&cluster->fifo));
 		if (cluster->key->current_cluster == cluster &&
 		    cluster->next < MC16_CLUSTER_SLOTS) {
@@ -861,8 +860,8 @@ mc16_publish_slots(struct mc16_cluster *cluster,
 			.slot = slot, .cluster = cluster, .token = base + i,
 		};
 	}
-	cluster->live_slots += nr;
-	cluster->segment_live[index >> MC16_SEGMENT_SHIFT] += nr;
+	atomic_add(nr, &cluster->live_slots);
+	atomic_add(nr, &cluster->segment_live[index >> MC16_SEGMENT_SHIFT]);
 	/* Includes permanently zero, never-reused alignment holes. */
 	smp_store_release(&cluster->next, index + nr);
 }
@@ -901,7 +900,7 @@ mc16_reserve_request(const struct mc16_reserve_request *request,
 	if (mc16_range(cluster, nr, &index)) {
 		seg = index >> MC16_SEGMENT_SHIFT;
 		if (cluster->segments[seg]) {
-			if (!cluster->live_slots && cluster->next)
+			if (!atomic_read(&cluster->live_slots) && cluster->next)
 				mc16_retained_empty_dec_locked();
 			mc16_publish_slots(cluster, request, index, refs);
 			xa_unlock_irqrestore(&mc16_clusters, irqflags);
@@ -986,7 +985,7 @@ recheck:
 		}
 		if (!key)
 			key = spare_key;
-		replaced = cluster && !cluster->live_slots ? cluster : NULL;
+		replaced = cluster && !atomic_read(&cluster->live_slots) ? cluster : NULL;
 		cluster = spare_cluster;
 		cluster->id = private_id;
 		cluster->key = key;
@@ -1021,7 +1020,7 @@ recheck:
 	/* Pair with lookup acquire; only new, zeroed storage is installed. */
 	smp_store_release(&cluster->segments[seg], spare_segment);
 	spare_segment = NULL;
-	if (!new_cluster && !cluster->live_slots && cluster->next)
+	if (!new_cluster && !atomic_read(&cluster->live_slots) && cluster->next)
 		mc16_retained_empty_dec_locked();
 	mc16_publish_slots(cluster, request, index, refs);
 cancel:

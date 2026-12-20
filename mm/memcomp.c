@@ -2643,24 +2643,24 @@ static bool memcomp_comp_budget_put_locked(void)
 static int memcomp_comp_ctx_claim(unsigned long *free_mask,
 				  unsigned long eligible_mask)
 {
-	unsigned long available = *free_mask & eligible_mask;
+	unsigned long available = READ_ONCE(*free_mask) & eligible_mask;
 	unsigned int idx;
 
 	if (!available)
 		return -EBUSY;
 
 	idx = __ffs(available);
-	__clear_bit(idx, free_mask);
+	WRITE_ONCE(*free_mask, *free_mask & ~BIT(idx));
 	return idx;
 }
 
 static bool memcomp_comp_ctx_release(unsigned long *free_mask,
 				     unsigned int idx)
 {
-	if (test_bit(idx, free_mask))
+	if (READ_ONCE(*free_mask) & BIT(idx))
 		return false;
 
-	__set_bit(idx, free_mask);
+	WRITE_ONCE(*free_mask, *free_mask | BIT(idx));
 	return true;
 }
 
@@ -3060,7 +3060,7 @@ static void memcomp_put_comp_ctx(struct memcomp_reclaim_ctx *ctx)
 	 * The test itself must stay: releasing ctx->lock for a context we no
 	 * longer own would unlock a mutex held by another task.
 	 */
-	if (WARN_ON_ONCE(test_bit(idx, &memcomp_comp_ctx_free)))
+	if (WARN_ON_ONCE(READ_ONCE(memcomp_comp_ctx_free) & BIT(idx)))
 		return;
 
 	borrowed = ctx->borrowed;

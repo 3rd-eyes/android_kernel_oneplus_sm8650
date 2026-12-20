@@ -99,6 +99,7 @@ static inline void wake_throttle_isolated(pg_data_t *pgdat)
 }
 
 vm_fault_t do_swap_page(struct vm_fault *vmf);
+int folio_put_wait_locked(struct folio *folio, int state);
 void folio_rotate_reclaimable(struct folio *folio);
 bool __folio_end_writeback(struct folio *folio);
 void deactivate_file_folio(struct folio *folio);

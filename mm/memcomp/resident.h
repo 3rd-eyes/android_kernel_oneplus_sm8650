@@ -6,10 +6,27 @@
 static inline vm_fault_t
 mc16_resident_lock_or_retry(struct folio *folio, struct vm_fault *vmf)
 {
+	vm_fault_t ret;
+
 #ifdef CONFIG_MEMCOMP_KUNIT_TEST
 	KUNIT_STATIC_STUB_REDIRECT(mc16_resident_lock_or_retry, folio, vmf);
 #endif
-	return folio_lock_or_retry(folio, vmf);
+	might_sleep();
+	if (folio_trylock(folio))
+		return 0;
+	if (fault_flag_allow_retry_first(vmf->flags) &&
+	    !(vmf->flags & FAULT_FLAG_RETRY_NOWAIT)) {
+		int state = vmf->flags & FAULT_FLAG_KILLABLE ?
+			    TASK_KILLABLE : TASK_UNINTERRUPTIBLE;
+
+		release_fault_lock(vmf);
+		folio_put_wait_locked(folio, state);
+		return VM_FAULT_RETRY;
+	}
+	ret = __folio_lock_or_retry(folio, vmf);
+	if (ret)
+		folio_put(folio);
+	return ret;
 }
 
 /*
@@ -58,7 +75,6 @@ mc16_load_resident(struct vm_fault *vmf, struct memcomp_ref *ref, bool *handled)
 
 	ret = mc16_resident_lock_or_retry(folio, vmf);
 	if (ret) {
-		folio_put(folio);
 		mc16_ref_put(ref);
 		return ret;
 	}
