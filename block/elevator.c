@@ -638,6 +638,15 @@ static struct elevator_type *elevator_get_default(struct request_queue *q)
 	if (q->tag_set->flags & BLK_MQ_F_NO_SCHED_BY_DEFAULT)
 		return NULL;
 
+#ifdef CONFIG_MQ_IOSCHED_DEFAULT_ADIOS
+	if (q->disk && !strcmp(q->disk->disk_name, "sda")) {
+		struct elevator_type *e = elevator_get(q, "adios", false);
+
+		if (e)
+			return e;
+	}
+#endif
+
 	if (q->nr_hw_queues != 1 &&
 	    !blk_mq_is_shared_tags(q->tag_set->flags))
 		return NULL;
