@@ -3414,7 +3414,7 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 	memcomp_compress_timing_account(timing, compress_timing,
 					timing_outcome);
 	if (!precomp && codec == MEMCOMP_CODEC_LZ4 &&
-	    (ret || raw_reason != MEMCOMP_RAW_NONE) &&
+	    !staging && current_is_kswapd() && (ret || (raw_reason != MEMCOMP_RAW_NONE && dst_len <= src_len + 256)) &&
 	    smp_load_acquire(&memcomp_codecs[MEMCOMP_CODEC_ZSTD].ready)) {
 		unsigned int ctx_idx = ctx - memcomp_comp_ctxs;
 		struct crypto_comp *zstd_tfm = memcomp_codecs[MEMCOMP_CODEC_ZSTD].enc[ctx_idx];

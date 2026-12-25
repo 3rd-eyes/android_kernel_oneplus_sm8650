@@ -121,8 +121,10 @@ static inline void shrinker_free(struct shrinker *shrinker)
 {
 	if (!shrinker)
 		return;
-	if (shrinker->flags & SHRINKER_REGISTERED)
+	if (shrinker->flags & SHRINKER_REGISTERED) {
 		unregister_shrinker(shrinker);
+		shrinker->flags &= ~SHRINKER_REGISTERED;
+	}
 	kfree(shrinker);
 }
 
