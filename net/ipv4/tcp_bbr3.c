@@ -2267,7 +2267,10 @@ static enum tcp_bbr_phase bbr_get_phase(struct bbr3 *bbr)
 	}
 }
 
-static size_t bbr3_get_info(struct sock *sk, u32 ext, int *attr,
+/* Not hooked up as .get_info: TCP_CC_INFO calls it without the socket lock,
+ * while setsockopt(TCP_CONGESTION) frees the ctx and reuses its slot.
+ */
+static size_t __maybe_unused bbr3_get_info(struct sock *sk, u32 ext, int *attr,
 			    union tcp_cc_info *info)
 {
 	if (ext & (1 << (INET_DIAG_BBRINFO - 1)) ||
@@ -2351,7 +2354,6 @@ static struct tcp_congestion_ops tcp_bbr_cong_ops __read_mostly = {
 	.cwnd_event	= bbr3_cwnd_event,
 	.ssthresh	= bbr3_ssthresh,
 	.min_tso_segs = bbr3_tso_segs,
-	.get_info	= bbr3_get_info,
 	.set_state	= bbr3_set_state,
 };
 
