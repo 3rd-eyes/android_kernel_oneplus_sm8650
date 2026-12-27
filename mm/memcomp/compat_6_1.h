@@ -5,6 +5,7 @@
 #include <linux/mm.h>
 #include <linux/swap.h>
 #include <linux/swapops.h>
+#include "../swap.h"
 #include <linux/memcontrol.h>
 #include <linux/mempolicy.h>
 #include <linux/shrinker.h>
@@ -93,7 +94,6 @@ static inline int mem_cgroup_memcomp_charge(struct folio *folio, struct mm_struc
 static inline int mem_cgroup_memcomp_id_get_checked(struct folio *folio, u16 *id) { *id = 0; return 0; }
 static inline bool mem_cgroup_memcomp_id_get_ref(u16 id) { return true; }
 static inline void mem_cgroup_memcomp_id_put(u16 id) {}
-extern void swap_readpage(struct page *page, bool synchronous, struct swap_iocb **plug);
 static inline void *workingset_memcomp_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
 {
 	return workingset_eviction(folio, target_memcg);
