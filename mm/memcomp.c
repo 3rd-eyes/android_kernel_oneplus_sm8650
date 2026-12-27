@@ -3400,27 +3400,13 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 	if (!ret)
 		raw_reason = memcomp_payload_raw_reason(dst_len, src_len,
 							huge_class_size);
-	/* Nothing after this point is compression. */
-	compress_timing =
-		memcomp_compress_timing_end(timing, compress_timing);
-	if (ret)
-		timing_outcome = MEMCOMP_COMPRESS_TIMING_ERROR;
-	else if (raw_reason == MEMCOMP_RAW_HUGE_CLASS)
-		timing_outcome = MEMCOMP_COMPRESS_TIMING_RAW_HUGE;
-	else if (raw_reason == MEMCOMP_RAW_GE_PAGE)
-		timing_outcome = MEMCOMP_COMPRESS_TIMING_RAW_GE_PAGE;
-	else
-		timing_outcome = MEMCOMP_COMPRESS_TIMING_COMPRESSIBLE;
-	memcomp_compress_timing_account(timing, compress_timing,
-					timing_outcome);
 	if (!precomp && codec == MEMCOMP_CODEC_LZ4 &&
 	    !staging && current_is_kswapd() && (ret || (raw_reason != MEMCOMP_RAW_NONE && dst_len <= src_len + 256)) &&
 	    smp_load_acquire(&memcomp_codecs[MEMCOMP_CODEC_ZSTD].ready)) {
 		unsigned int ctx_idx = ctx - memcomp_comp_ctxs;
 		struct crypto_comp *zstd_tfm = memcomp_codecs[MEMCOMP_CODEC_ZSTD].enc[ctx_idx];
 
-		if (zstd_tfm && (!staging ||
-		    !strcmp(crypto_tfm_alg_driver_name(crypto_comp_tfm(zstd_tfm)), "zstd-generic"))) {
+		if (zstd_tfm && (!strcmp(crypto_tfm_alg_driver_name(crypto_comp_tfm(zstd_tfm)), "zstd-generic"))) {
 			unsigned int zstd_len = MEMCOMP_MAX_COMPRESSED_SIZE;
 			int zstd_ret = crypto_comp_compress(zstd_tfm, src, src_len,
 							    compressed, &zstd_len);
@@ -3437,6 +3423,19 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 			}
 		}
 	}
+	/* Nothing after this point is compression. */
+	compress_timing =
+		memcomp_compress_timing_end(timing, compress_timing);
+	if (ret)
+		timing_outcome = MEMCOMP_COMPRESS_TIMING_ERROR;
+	else if (raw_reason == MEMCOMP_RAW_HUGE_CLASS)
+		timing_outcome = MEMCOMP_COMPRESS_TIMING_RAW_HUGE;
+	else if (raw_reason == MEMCOMP_RAW_GE_PAGE)
+		timing_outcome = MEMCOMP_COMPRESS_TIMING_RAW_GE_PAGE;
+	else
+		timing_outcome = MEMCOMP_COMPRESS_TIMING_COMPRESSIBLE;
+	memcomp_compress_timing_account(timing, compress_timing,
+					timing_outcome);
 	if (staging) {
 		memcomp_detach_reclaim_ctx(ctxp, staging);
 		timing = &staging->timing;
