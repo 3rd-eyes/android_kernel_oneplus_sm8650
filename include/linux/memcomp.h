@@ -45,6 +45,7 @@ enum memcomp_anon_fail_event {
 #ifdef CONFIG_MEMCOMP
 
 bool memcomp_available(void);
+u64 memcomp_get_stored_bytes(void);
 /* Process context only, with no PTL or XArray lock held. */
 bool memcomp_mincore(unsigned long token);
 bool memcomp_release_folio_reclaim(struct folio *folio,
@@ -201,6 +202,11 @@ static inline bool memcomp_mincore(unsigned long token)
 static inline bool memcomp_available(void)
 {
 	return false;
+}
+
+static inline u64 memcomp_get_stored_bytes(void)
+{
+	return 0;
 }
 
 static inline void memcomp_count_initial_compress(void)

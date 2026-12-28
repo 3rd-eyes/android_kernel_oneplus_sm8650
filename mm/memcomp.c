@@ -230,8 +230,8 @@ static void memcomp_debug_elapsed(u64 start, atomic64_t *total,
 #define memcomp_debug_inc(...)		do { } while (0)
 #define memcomp_debug_dec(...)		do { } while (0)
 #define memcomp_debug_add(...)		do { } while (0)
-#define memcomp_debug_long_inc(...)		do { } while (0)
-#define memcomp_debug_long_dec(...)		do { } while (0)
+#define memcomp_debug_long_inc(counter)		atomic_long_inc(counter)
+#define memcomp_debug_long_dec(counter)		atomic_long_dec(counter)
 #define memcomp_debug_long_add(...)		do { } while (0)
 #define memcomp_debug_long_sub(...)		do { } while (0)
 #define memcomp_debug_this_cpu_inc(...)	do { } while (0)
@@ -748,13 +748,13 @@ static atomic64_t memcomp_direct_store_fail = ATOMIC64_INIT(0);
 static atomic64_t memcomp_pageout_store_ok = ATOMIC64_INIT(0);
 static atomic64_t memcomp_pageout_store_fail = ATOMIC64_INIT(0);
 #endif
+static atomic_long_t memcomp_swapped_entries = ATOMIC_LONG_INIT(0);
 #ifdef CONFIG_MEMCOMP_DEBUG_STATS
 static atomic64_t memcomp_swapped_read_io = ATOMIC64_INIT(0);
 static atomic64_t memcomp_swapped_read_error = ATOMIC64_INIT(0);
 static atomic64_t memcomp_swapped_read_cached = ATOMIC64_INIT(0);
 static atomic64_t memcomp_writeback_decompress_error = ATOMIC64_INIT(0);
 static atomic64_t memcomp_writeback_write_error = ATOMIC64_INIT(0);
-static atomic_long_t memcomp_swapped_entries = ATOMIC_LONG_INIT(0);
 static atomic64_t memcomp_swapoff_entries = ATOMIC64_INIT(0);
 static atomic64_t memcomp_swapoff_read_io = ATOMIC64_INIT(0);
 static atomic64_t memcomp_swapoff_fail = ATOMIC64_INIT(0);
@@ -1373,6 +1373,18 @@ bool memcomp_available(void)
 {
 	return memcomp_is_enabled() &&
 	       READ_ONCE(memcomp_nr_comp_ctxs);
+}
+
+u64 memcomp_get_stored_bytes(void)
+{
+	u64 total, swapped;
+
+	if (!memcomp_is_enabled())
+		return 0;
+
+	total = mc16_zero_stored_bytes(atomic64_read(&memcomp_stored_bytes));
+	swapped = (u64)max_t(long, 0, atomic_long_read(&memcomp_swapped_entries)) << PAGE_SHIFT;
+	return total > swapped ? total - swapped : 0;
 }
 
 #ifdef CONFIG_MEMCOMP_DEBUG_STATS

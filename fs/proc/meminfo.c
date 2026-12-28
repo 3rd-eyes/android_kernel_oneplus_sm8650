@@ -13,10 +13,10 @@
 #include <linux/vmstat.h>
 #include <linux/atomic.h>
 #include <linux/vmalloc.h>
+#include <linux/memcomp.h>
 #ifdef CONFIG_CMA
 #include <linux/cma.h>
 #endif
-#include <trace/hooks/mm.h>
 #include <asm/page.h>
 #include "internal.h"
 #include <trace/hooks/mm.h>
@@ -58,6 +58,15 @@ static int meminfo_proc_show(struct seq_file *m, void *v)
 	sreclaimable = global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B);
 	sunreclaim = global_node_page_state_pages(NR_SLAB_UNRECLAIMABLE_B);
 
+#ifdef CONFIG_MEMCOMP
+	if (memcomp_available()) {
+		unsigned long virt_total = (i.totalram * 3) >> 2;
+		unsigned long stored_pages = memcomp_get_stored_bytes() >> PAGE_SHIFT;
+		unsigned long virt_free = virt_total > stored_pages ? virt_total - stored_pages : 0;
+		i.totalswap += virt_total;
+		i.freeswap += virt_free;
+	}
+#endif
 	show_val_kb(m, "MemTotal:       ", i.totalram);
 	show_val_kb(m, "MemFree:        ", i.freeram);
 	show_val_kb(m, "MemAvailable:   ", available);
