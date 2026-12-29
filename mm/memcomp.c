@@ -197,6 +197,12 @@
 /* Foreground reclaim is limited by contexts, not the background budget. */
 #define MEMCOMP_DIRECT_COMP_BUDGET 0
 
+/* ZSTD rescue margin */
+#define MEMCOMP_ZSTD_MARGIN_MIN		128U
+#define MEMCOMP_ZSTD_MARGIN_DEFAULT	512U
+#define MEMCOMP_ZSTD_MARGIN_MAX		896U
+static unsigned int memcomp_zstd_rescue_margin __read_mostly = MEMCOMP_ZSTD_MARGIN_DEFAULT;
+
 #ifdef CONFIG_MEMCOMP_DEBUG_STATS
 #define memcomp_debug_inc(counter)		atomic64_inc(counter)
 #define memcomp_debug_dec(counter)		atomic64_dec(counter)
@@ -3413,24 +3419,38 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 		raw_reason = memcomp_payload_raw_reason(dst_len, src_len,
 							huge_class_size);
 	if (!precomp && codec == MEMCOMP_CODEC_LZ4 &&
-	    !staging && current_is_kswapd() && (ret || (raw_reason != MEMCOMP_RAW_NONE && dst_len <= src_len + 256)) &&
+	    !staging && current_is_kswapd() &&
+	    raw_reason == MEMCOMP_RAW_HUGE_CLASS &&
 	    smp_load_acquire(&memcomp_codecs[MEMCOMP_CODEC_ZSTD].ready)) {
-		unsigned int ctx_idx = ctx - memcomp_comp_ctxs;
-		struct crypto_comp *zstd_tfm = memcomp_codecs[MEMCOMP_CODEC_ZSTD].enc[ctx_idx];
+		unsigned int margin = READ_ONCE(memcomp_zstd_rescue_margin);
 
-		if (zstd_tfm && (!strcmp(crypto_tfm_alg_driver_name(crypto_comp_tfm(zstd_tfm)), "zstd-generic"))) {
-			unsigned int zstd_len = MEMCOMP_MAX_COMPRESSED_SIZE;
-			int zstd_ret = crypto_comp_compress(zstd_tfm, src, src_len,
-							    compressed, &zstd_len);
-			zstd_ret = memcomp_compress_result(zstd_ret, &zstd_len, src_len);
-			if (!zstd_ret) {
-				enum memcomp_raw_reason zstd_reason =
-					memcomp_payload_raw_reason(zstd_len, src_len, huge_class_size);
-				if (zstd_reason == MEMCOMP_RAW_NONE) {
+		if (memcomp_writeback_scope_active(numa_node_id()))
+			margin = min(margin + 256U, MEMCOMP_ZSTD_MARGIN_MAX);
+
+		if (dst_len <= huge_class_size + margin) {
+			unsigned int ctx_idx = ctx - memcomp_comp_ctxs;
+			struct crypto_comp *zstd_tfm = memcomp_codecs[MEMCOMP_CODEC_ZSTD].enc[ctx_idx];
+
+			if (zstd_tfm && !strcmp(crypto_tfm_alg_driver_name(crypto_comp_tfm(zstd_tfm)), "zstd-generic")) {
+				unsigned int zstd_len = MEMCOMP_MAX_COMPRESSED_SIZE;
+				int zstd_ret = crypto_comp_compress(zstd_tfm, src, src_len,
+								    compressed, &zstd_len);
+				zstd_ret = memcomp_compress_result(zstd_ret, &zstd_len, src_len);
+				if (!zstd_ret &&
+				    memcomp_payload_raw_reason(zstd_len, src_len, huge_class_size) == MEMCOMP_RAW_NONE) {
 					ret = 0;
 					dst_len = zstd_len;
 					raw_reason = MEMCOMP_RAW_NONE;
 					codec = MEMCOMP_CODEC_ZSTD;
+
+					if (margin < MEMCOMP_ZSTD_MARGIN_MAX)
+						WRITE_ONCE(memcomp_zstd_rescue_margin,
+							   min(margin + 16U, MEMCOMP_ZSTD_MARGIN_MAX));
+				} else {
+					if (margin > MEMCOMP_ZSTD_MARGIN_MIN)
+						WRITE_ONCE(memcomp_zstd_rescue_margin,
+							   margin > MEMCOMP_ZSTD_MARGIN_MIN + 64U ?
+							   margin - 64U : MEMCOMP_ZSTD_MARGIN_MIN);
 				}
 			}
 		}
