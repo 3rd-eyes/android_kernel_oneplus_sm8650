@@ -6722,11 +6722,15 @@ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 	unsigned long nr_reclaimed, nr_scanned;
 	struct lruvec *target_lruvec;
 	bool reclaimable = false;
+	bool wb_scope = current_is_kswapd() && !cgroup_reclaim(sc);
+
+	if (wb_scope)
+		memcomp_reclaim_writeback_begin(pgdat->node_id, sc->reclaim_idx);
 
 	trace_android_vh_shrink_node(pgdat, sc->target_mem_cgroup);
 	if (lru_gen_enabled() && global_reclaim(sc)) {
 		lru_gen_shrink_node(pgdat, sc);
-		return;
+		goto out;
 	}
 
 	target_lruvec = mem_cgroup_lruvec(sc->target_mem_cgroup, pgdat);
@@ -6826,6 +6830,10 @@ again:
 	 */
 	if (reclaimable)
 		pgdat->kswapd_failures = 0;
+
+out:
+	if (wb_scope)
+		memcomp_reclaim_writeback_end(pgdat->node_id);
 }
 
 /*
