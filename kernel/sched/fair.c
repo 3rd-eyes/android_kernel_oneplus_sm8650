@@ -3625,7 +3625,12 @@ static inline void update_tg_load_avg(struct cfs_rq *cfs_rq)
 	if (!cpu_active(cpu_of(rq_of(cfs_rq))))
 		return;
 
-	if (abs(delta) > cfs_rq->tg_load_avg_contrib / 64) {
+	/*
+	 * Force update when local load_avg reaches 0 while contribution is
+	 * still non-zero, preventing stale load_avg on tg->load_avg.
+	 */
+	if ((!cfs_rq->avg.load_avg && cfs_rq->tg_load_avg_contrib) ||
+	    abs(delta) > cfs_rq->tg_load_avg_contrib / 64) {
 		atomic_long_add(delta, &cfs_rq->tg->load_avg);
 		cfs_rq->tg_load_avg_contrib = cfs_rq->avg.load_avg;
 	}
@@ -3639,6 +3644,9 @@ static inline void clear_tg_load_avg(struct cfs_rq *cfs_rq)
 	 * No need to update load_avg for root_task_group, as it is not used.
 	 */
 	if (cfs_rq->tg == &root_task_group)
+		return;
+
+	if (!cfs_rq->tg_load_avg_contrib)
 		return;
 
 	delta = 0 - cfs_rq->tg_load_avg_contrib;
