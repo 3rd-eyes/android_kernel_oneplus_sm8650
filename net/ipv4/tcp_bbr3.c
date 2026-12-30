@@ -287,8 +287,8 @@ static void bbr3_skb_marked_lost(struct sock *sk, const struct sk_buff *skb);
 
 static inline struct bbr3 *bbr3_get_priv(const struct sock *sk)
 {
-	/* Read the address value out of slot 0 of the 104-byte array space */
-	struct bbr3 *bbr = *(struct bbr3 **)inet_csk_ca(sk);
+	/* slot 12: bbr's lockless get_info shows slot 0 to apps */
+	struct bbr3 *bbr = *((struct bbr3 **)inet_csk_ca(sk) + 12);
 
 	return (bbr && bbr->owner == sk) ? bbr : NULL;
 }
@@ -1993,7 +1993,10 @@ static void bbr3_main(struct sock *sk, const struct rate_sample *rs)
 		/* Fail closed: ctx alloc failed in bbr3_init(); behave as Reno
 		 * instead of freezing cwnd. ssthresh/undo fall back to Reno too.
 		 */
-		tcp_reno_cong_avoid(sk, 0, rs->acked_sacked);
+		if (tcp_in_cwnd_reduction(sk))
+			tcp_snd_cwnd_set(tp, min(tcp_snd_cwnd(tp), tp->snd_ssthresh));
+		else
+			tcp_reno_cong_avoid(sk, 0, rs->acked_sacked);
 		return;
 	}
 
@@ -2034,7 +2037,7 @@ static struct kmem_cache *bbr3_cache __read_mostly;
 static void bbr3_init(struct sock *sk)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
-	struct bbr3 **bbr3_ptr = (struct bbr3 **)inet_csk_ca(sk);
+	struct bbr3 **bbr3_ptr = (struct bbr3 **)inet_csk_ca(sk) + 12;
 	struct bbr3 *bbr;
 
 	bbr = kmem_cache_zalloc(bbr3_cache, GFP_ATOMIC | __GFP_NOWARN);
@@ -2130,7 +2133,7 @@ static void bbr3_init(struct sock *sk)
 
 __used noinline static void bbr3_release(struct sock *sk)
 {
-	struct bbr3 **bbr3_ptr = (struct bbr3 **)inet_csk_ca(sk);
+	struct bbr3 **bbr3_ptr = (struct bbr3 **)inet_csk_ca(sk) + 12;
 	struct bbr3 *bbr = *bbr3_ptr;
 
 	tcp_sk(sk)->ecn_flags &= ~TCP_ECN_ECT_PERMANENT;
