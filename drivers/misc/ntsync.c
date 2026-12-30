@@ -19,6 +19,7 @@
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/time_namespace.h>
 #include <uapi/linux/ntsync.h>
 #include <linux/delay.h>
 #include <linux/workqueue.h>
@@ -857,6 +858,8 @@ static int ntsync_schedule(const struct ntsync_q *q, const struct ntsync_wait_ar
 
 	if (args->flags & NTSYNC_WAIT_REALTIME)
 		clock = CLOCK_REALTIME;
+	else
+		timeout = timens_ktime_to_host(clock, timeout);
 
 	do {
 		if (signal_pending(current)) {
@@ -891,6 +894,9 @@ static int setup_wait(struct ntsync_device *dev,
 	__u32 i, j;
 
 	if (args->pad || (args->flags & ~NTSYNC_WAIT_REALTIME))
+		return -EINVAL;
+
+	if (!args->owner)
 		return -EINVAL;
 
 	if (size >= sizeof(fds))
@@ -1213,25 +1219,29 @@ static void ntsync_fix_perms_worker(struct work_struct *work)
     static int tries;
     struct path path;
     char *ctx = "u:object_r:gpu_device:s0";
-    if (!kern_path("/dev/ntsync", LOOKUP_FOLLOW, &path)) {
+    int ret = kern_path("/dev/ntsync", LOOKUP_FOLLOW, &path);
+
+    if (!ret) {
         struct inode *inode = d_backing_inode(path.dentry);
-        if (inode) {
+
+        inode_lock(inode);
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5,12,0)
-             __vfs_setxattr_noperm(path.dentry, "security.selinux", ctx, strlen(ctx) + 1, 0);
+        ret = __vfs_setxattr_noperm(path.dentry, "security.selinux", ctx, strlen(ctx) + 1, 0);
 #elif LINUX_VERSION_CODE < KERNEL_VERSION(6,3,0)
-            __vfs_setxattr_noperm(&init_user_ns, path.dentry, "security.selinux", ctx, strlen(ctx) + 1, 0);
+        ret = __vfs_setxattr_noperm(&init_user_ns, path.dentry, "security.selinux", ctx, strlen(ctx) + 1, 0);
 #else
-            __vfs_setxattr_noperm(&nop_mnt_idmap, path.dentry, "security.selinux", ctx, strlen(ctx) + 1, 0);
+        ret = __vfs_setxattr_noperm(&nop_mnt_idmap, path.dentry, "security.selinux", ctx, strlen(ctx) + 1, 0);
 #endif
-            inode->i_mode = (inode->i_mode & ~S_IALLUGO) | 0666;
-            pr_info("ntsync: Applied 0666 and gpu_device context\n");
-        }
+        inode->i_mode = (inode->i_mode & ~S_IALLUGO) | 0666;
+        inode_unlock(inode);
         path_put(&path);
-    } else if (++tries < 60) {
-        schedule_delayed_work(&ntsync_perm_work, HZ);
-    } else {
-        pr_warn("ntsync: no /dev/ntsync, access not set\n");
     }
+    if (!ret)
+        pr_info("ntsync: Applied 0666 and gpu_device context\n");
+    else if (++tries < 60)
+        schedule_delayed_work(&ntsync_perm_work, HZ);
+    else
+        pr_warn("ntsync: access to /dev/ntsync not set: %d\n", ret);
 }
 
 static const struct file_operations ntsync_fops = {
