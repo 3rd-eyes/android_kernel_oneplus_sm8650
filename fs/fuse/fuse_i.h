@@ -2092,6 +2092,24 @@ static inline int fuse_bpf_run(struct bpf_prog *prog, struct fuse_bpf_args *fba)
 	fer;								\
 })
 
+/*
+ * The backing fd in a lookup reply is opened in the process that writes the
+ * reply. For AppFuse that is system_server, passing on what an app wrote.
+ * AppFuse mounts with default_permissions and minor <= 15, MediaProvider
+ * without it and with minor >= 31.
+ */
+static inline bool fuse_bpf_backing_allowed(const struct fuse_conn *fc)
+{
+	return !fc->default_permissions && fc->minor >= 31;
+}
+
+#else /* CONFIG_FUSE_BPF */
+
+static inline bool fuse_bpf_backing_allowed(const struct fuse_conn *fc)
+{
+	return false;
+}
+
 #endif /* CONFIG_FUSE_BPF */
 
 #endif /* _FS_FUSE_I_H */

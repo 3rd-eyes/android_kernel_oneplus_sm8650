@@ -475,6 +475,14 @@ static void fuse_adjust_compat(struct fuse_conn *fc, struct fuse_args *args)
 			break;
 		}
 	}
+
+	/* No fuse-bpf reply from this server: a longer one is refused. */
+	if ((args->opcode == FUSE_LOOKUP ||
+	     args->opcode == (FUSE_LOOKUP | FUSE_POSTFILTER)) &&
+	    args->out_numargs > 1 && !fuse_bpf_backing_allowed(fc)) {
+		args->out_argvar = false;
+		args->out_args[1].size = 0;
+	}
 }
 
 static void fuse_force_creds(struct fuse_req *req)
