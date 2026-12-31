@@ -310,6 +310,9 @@ loff_t seq_lseek(struct file *file, loff_t offset, int whence)
 	struct seq_file *m = file->private_data;
 	loff_t retval = -EINVAL;
 
+	if (unlikely(!m))
+		return -EINVAL;
+
 	mutex_lock(&m->lock);
 	switch (whence) {
 	case SEEK_CUR:
