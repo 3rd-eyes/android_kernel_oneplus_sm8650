@@ -1901,14 +1901,14 @@ static int uclamp_validate(struct task_struct *p,
 	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MIN) {
 		util_min = attr->sched_util_min;
 
-		if (util_min + 1 > SCHED_CAPACITY_SCALE + 1)
+		if (util_min < -1 || util_min > SCHED_CAPACITY_SCALE)
 			return -EINVAL;
 	}
 
 	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX) {
 		util_max = attr->sched_util_max;
 
-		if (util_max + 1 > SCHED_CAPACITY_SCALE + 1)
+		if (util_max < -1 || util_max > SCHED_CAPACITY_SCALE)
 			return -EINVAL;
 	}
 
