@@ -2790,6 +2790,14 @@ static int load_module(struct load_info *info, const char __user *uargs,
 	 * Now that we know we have the correct module name, check
 	 * if it's blacklisted.
 	 */
+#ifdef CONFIG_MEMCOMP
+	if (!strcmp(info->name, "zram") || !strcmp(info->name, "zsmalloc")) {
+		pr_info("memcomp: skipping external module %s (handled in-kernel)\n",
+			info->name);
+		err = -EEXIST;
+		goto free_copy;
+	}
+#endif
 	if (blacklisted(info->name)) {
 		err = -EPERM;
 		pr_err("Module %s is blacklisted\n", info->name);
