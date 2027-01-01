@@ -657,6 +657,16 @@ static inline unsigned long get_util_to_cost(int cpu, unsigned long util)
 	else
 		return wrq->cluster->util_to_cost[util];
 }
+struct walt_energy_cache {
+	unsigned long base_sum_util[MAX_CLUSTERS];
+	unsigned long base_max_util_same[MAX_CLUSTERS];
+	unsigned long base_max2_util_same[MAX_CLUSTERS];
+	int max_cpu_same[MAX_CLUSTERS];
+	unsigned long base_max_util_diff[MAX_CLUSTERS];
+	unsigned long base_max2_util_diff[MAX_CLUSTERS];
+	int max_cpu_diff[MAX_CLUSTERS];
+	bool valid;
+};
 
 /**
  * walt_em_cpu_energy() - Estimates the energy consumed by the CPUs of a
@@ -759,7 +769,8 @@ static inline unsigned long walt_em_cpu_energy(struct em_perf_domain *pd,
  */
 static long
 walt_pd_compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *pd, u64 *prs,
-		struct compute_energy_output *output, unsigned int x)
+		struct compute_energy_output *output, unsigned int x,
+		struct walt_energy_cache *ecache, int pd_idx)
 {
 	struct cpumask *pd_mask = perf_domain_span(pd);
 	unsigned long max_util = 0, sum_util = 0;
@@ -770,19 +781,48 @@ walt_pd_compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *p
 	if (same_cluster(task_cpu(p), dst_cpu))
 		prev_dst_same_cluster = true;
 
-	/*
-	 * The capacity state of CPUs of the current rd can be driven by CPUs
-	 * of another rd if they belong to the same pd. So, account for the
-	 * utilization of these CPUs too by masking pd with cpu_online_mask
-	 * instead of the rd span.
-	 *
-	 * If an entire pd is outside of the current rd, it will not appear in
-	 * its pd list and will not be accounted by compute_energy().
-	 */
-	for_each_cpu_and(cpu, pd_mask, cpu_online_mask) {
-		sum_util += cpu_util_next_walt(cpu, p, dst_cpu);
-		cpu_util = cpu_util_next_walt_prs(cpu, p, dst_cpu, prev_dst_same_cluster, prs);
-		max_util = max(max_util, cpu_util);
+	if (ecache && ecache->valid && pd_idx < MAX_CLUSTERS) {
+		int max_cpu = prev_dst_same_cluster ?
+			      ecache->max_cpu_same[pd_idx] :
+			      ecache->max_cpu_diff[pd_idx];
+		unsigned long base_max2 = prev_dst_same_cluster ?
+					  ecache->base_max2_util_same[pd_idx] :
+					  ecache->base_max2_util_diff[pd_idx];
+
+		sum_util = ecache->base_sum_util[pd_idx];
+		max_util = prev_dst_same_cluster ?
+			   ecache->base_max_util_same[pd_idx] :
+			   ecache->base_max_util_diff[pd_idx];
+
+		/* Re-add discounted p_cpu contribution when p is queued and migrating away */
+		if (unlikely(task_on_rq_queued(p)) && dst_cpu != task_cpu(p) &&
+		    cpumask_test_cpu(task_cpu(p), pd_mask) && cpu_online(task_cpu(p)))
+			sum_util += cpu_util_next_walt(task_cpu(p), p, -1);
+
+		if (cpumask_test_cpu(dst_cpu, pd_mask) && cpu_online(dst_cpu)) {
+			/* Avoid max(..., 0) underflow truncation when p is already queued on dst_cpu */
+			if (unlikely(task_on_rq_queued(p)) && dst_cpu == task_cpu(p)) {
+				sum_util += cpu_util_next_walt(dst_cpu, p, dst_cpu);
+			} else {
+				sum_util -= cpu_util_next_walt(dst_cpu, p, -1);
+				sum_util += cpu_util_next_walt(dst_cpu, p, dst_cpu);
+			}
+
+			/* Adjust max_util for dst_cpu in O(1) with second-max fallback */
+			cpu_util = cpu_util_next_walt_prs(dst_cpu, p, dst_cpu,
+							  prev_dst_same_cluster, prs);
+			if (dst_cpu == max_cpu)
+				max_util = max(base_max2, cpu_util);
+			else
+				max_util = max(max_util, cpu_util);
+		}
+	} else {
+		for_each_cpu_and(cpu, pd_mask, cpu_online_mask) {
+			sum_util += cpu_util_next_walt(cpu, p, dst_cpu);
+			cpu_util = cpu_util_next_walt_prs(cpu, p, dst_cpu,
+							  prev_dst_same_cluster, prs);
+			max_util = max(max_util, cpu_util);
+		}
 	}
 
 	max_util = scale_time_to_util(max_util);
@@ -795,17 +835,73 @@ walt_pd_compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *p
 
 static inline long
 walt_compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *pd,
-			cpumask_t *candidates, u64 *prs, struct compute_energy_output *output)
+			cpumask_t *candidates, u64 *prs, struct compute_energy_output *output,
+			struct walt_energy_cache *ecache)
 {
 	long energy = 0;
 	unsigned int x = 0;
+	int pd_idx = 0;
 
-	for (; pd; pd = pd->next) {
+	if (ecache && !ecache->valid) {
+		struct perf_domain *tmp_pd = pd;
+		int idx = 0, cpu;
+		bool queued = task_on_rq_queued(p);
+		int p_cpu = task_cpu(p);
+
+		for (; tmp_pd && idx < MAX_CLUSTERS; tmp_pd = tmp_pd->next, idx++) {
+			struct cpumask *pd_mask = perf_domain_span(tmp_pd);
+			unsigned long s_util = 0;
+			unsigned long m1_same = 0, m2_same = 0;
+			unsigned long m1_diff = 0, m2_diff = 0;
+			int c_same = -1, c_diff = -1;
+
+			if (!cpumask_intersects(candidates, pd_mask) &&
+			    !cpumask_test_cpu(p_cpu, pd_mask))
+				continue;
+
+			for_each_cpu_and(cpu, pd_mask, cpu_online_mask) {
+				unsigned long u_same, u_diff;
+
+				/* Exclude queued p_cpu from base sum to avoid max(0) clamp error */
+				if (!(unlikely(queued) && cpu == p_cpu))
+					s_util += cpu_util_next_walt(cpu, p, -1);
+
+				u_same = cpu_util_next_walt_prs(cpu, p, -1, true, prs);
+				if (u_same >= m1_same) {
+					m2_same = m1_same;
+					m1_same = u_same;
+					c_same = cpu;
+				} else if (u_same > m2_same) {
+					m2_same = u_same;
+				}
+
+				u_diff = cpu_util_next_walt_prs(cpu, p, -1, false, prs);
+				if (u_diff >= m1_diff) {
+					m2_diff = m1_diff;
+					m1_diff = u_diff;
+					c_diff = cpu;
+				} else if (u_diff > m2_diff) {
+					m2_diff = u_diff;
+				}
+			}
+			ecache->base_sum_util[idx] = s_util;
+			ecache->base_max_util_same[idx] = m1_same;
+			ecache->base_max2_util_same[idx] = m2_same;
+			ecache->max_cpu_same[idx] = c_same;
+			ecache->base_max_util_diff[idx] = m1_diff;
+			ecache->base_max2_util_diff[idx] = m2_diff;
+			ecache->max_cpu_diff[idx] = c_diff;
+		}
+		ecache->valid = true;
+	}
+
+	for (; pd; pd = pd->next, pd_idx++) {
 		struct cpumask *pd_mask = perf_domain_span(pd);
 
 		if (cpumask_intersects(candidates, pd_mask)
 				|| cpumask_test_cpu(task_cpu(p), pd_mask)) {
-			energy += walt_pd_compute_energy(p, dst_cpu, pd, prs, output, x);
+			energy += walt_pd_compute_energy(p, dst_cpu, pd, prs, output, x,
+							 ecache, pd_idx);
 			x++;
 		}
 	}
@@ -886,6 +982,7 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 	struct walt_task_struct *wts;
 	int pipeline_cpu;
 	bool force_energy_eval = false;
+	struct walt_energy_cache ecache = {};
 
 	if (walt_is_many_wakeup(sibling_count_hint) && prev_cpu != cpu &&
 			cpumask_test_cpu(prev_cpu, p->cpus_ptr))
@@ -1001,10 +1098,10 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 		if (trace_sched_compute_energy_enabled()) {
 			memset(&output, 0, sizeof(output));
 			prev_energy = walt_compute_energy(p, prev_cpu, pd, candidates, fbt_env.prs,
-					&output);
+					&output, &ecache);
 		} else {
 			prev_energy = walt_compute_energy(p, prev_cpu, pd, candidates, fbt_env.prs,
-					NULL);
+					NULL, &ecache);
 		}
 
 		best_energy = prev_energy;
@@ -1025,10 +1122,10 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 		if (trace_sched_compute_energy_enabled()) {
 			memset(&output, 0, sizeof(output));
 			cur_energy = walt_compute_energy(p, cpu, pd, candidates, fbt_env.prs,
-					&output);
+					&output, &ecache);
 		} else {
 			cur_energy = walt_compute_energy(p, cpu, pd, candidates, fbt_env.prs,
-					NULL);
+					NULL, &ecache);
 		}
 
 		if (cur_energy < best_energy) {
