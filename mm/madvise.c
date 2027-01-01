@@ -408,10 +408,7 @@ static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 		}
 
 		if (pmd_young(orig_pmd)) {
-			pmdp_invalidate(vma, addr, pmd);
-			orig_pmd = pmd_mkold(orig_pmd);
-
-			set_pmd_at(mm, addr, pmd, orig_pmd);
+			pmdp_test_and_clear_young(vma, addr, pmd);
 			tlb_remove_pmd_tlb_entry(tlb, pmd, addr);
 		}
 
@@ -431,6 +428,7 @@ huge_unlock:
 		spin_unlock(ptl);
 		if (pageout)
 			__reclaim_pages(&page_list, private->private);
+		cond_resched();
 		return 0;
 	}
 
