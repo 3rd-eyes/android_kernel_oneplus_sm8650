@@ -783,10 +783,15 @@ int smp_call_function_single(int cpu, smp_call_func_t func, void *info,
 
 	err = generic_exec_single(cpu, csd);
 
+	/*
+	 * For !wait, @csd is already queued and owned by the target CPU;
+	 * for wait, @csd is stack allocated. Neither requires the caller
+	 * to stay on the current CPU during the synchronous wait.
+	 */
+	put_cpu();
+
 	if (wait)
 		csd_lock_wait(csd);
-
-	put_cpu();
 
 	return err;
 }
