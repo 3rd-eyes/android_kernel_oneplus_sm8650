@@ -4440,7 +4440,7 @@ static int memcomp_defrag_slot_count(swp_entry_t swap)
 static int memcomp_defrag_read_page(swp_entry_t swap, void *dst)
 {
 	return memcomp_read_swapped_page(swap, false, 0, 0, dst,
-					     GFP_NOWAIT | __GFP_NOWARN);
+					     GFP_NOIO | __GFP_NORETRY | __GFP_NOWARN);
 }
 
 #include "memcomp/defrag.h"
