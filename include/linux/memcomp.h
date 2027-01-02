@@ -45,6 +45,10 @@ enum memcomp_anon_fail_event {
 #ifdef CONFIG_MEMCOMP
 
 bool memcomp_available(void);
+static inline bool memcomp_shmem_enabled(void)
+{
+	return memcomp_available();
+}
 u64 memcomp_get_stored_bytes(void);
 /* Process context only, with no PTL or XArray lock held. */
 bool memcomp_mincore(unsigned long token);
@@ -183,6 +187,12 @@ bool memcomp_store_cache(struct folio *folio, unsigned long *token);
  * consume and clear the guard.  Load keeps the guard on every return.
  */
 bool memcomp_load_folio_pin(unsigned long token, struct memcomp_ref *ref);
+static inline int memcomp_load_folio_wait(struct memcomp_ref *ref,
+					  struct vm_fault *vmf,
+					  bool wait_for_publish)
+{
+	return 0;
+}
 int memcomp_load_folio(struct memcomp_ref *ref, struct folio *folio);
 int memcomp_load_folio_zero(struct folio *folio);
 void memcomp_load_folio_abort(struct memcomp_ref *ref);
@@ -200,6 +210,11 @@ static inline bool memcomp_mincore(unsigned long token)
 }
 
 static inline bool memcomp_available(void)
+{
+	return false;
+}
+
+static inline bool memcomp_shmem_enabled(void)
 {
 	return false;
 }
@@ -455,6 +470,13 @@ static inline bool memcomp_load_folio_pin(unsigned long token,
 	return false;
 }
 
+static inline int memcomp_load_folio_wait(struct memcomp_ref *ref,
+					  struct vm_fault *vmf,
+					  bool wait_for_publish)
+{
+	return 0;
+}
+
 static inline int memcomp_load_folio(struct memcomp_ref *ref,
 				     struct folio *folio)
 {
@@ -534,4 +556,12 @@ static inline void folio_clear_incompressible(struct folio *folio)
 	folio->private = NULL;
 }
 
+#ifdef CONFIG_MEMCOMP_PROACTIVE_CONTROLLER
+void memcomp_proactive_notify(void);
+#else
+static inline void memcomp_proactive_notify(void)
+{
+}
 #endif
+
+#endif /* _LINUX_MEMCOMP_H */

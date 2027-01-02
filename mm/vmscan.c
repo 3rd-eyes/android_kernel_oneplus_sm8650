@@ -8113,7 +8113,8 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 
 	trace_mm_vmscan_wakeup_kswapd(pgdat->node_id, highest_zoneidx, order,
 				      gfp_flags);
-	wake_up_interruptible(&pgdat->kswapd_wait);
+		wake_up_interruptible(&pgdat->kswapd_wait);
+		memcomp_proactive_notify();
 }
 
 #ifdef CONFIG_HIBERNATION

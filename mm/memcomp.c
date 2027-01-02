@@ -22,6 +22,8 @@
 #include <linux/cacheflush.h>
 #include <linux/cpumask.h>
 #include <linux/crypto.h>
+#include <linux/lz4.h>
+#include <crypto/internal/zstd-internal.h>
 #include <linux/errno.h>
 #include <linux/gfp.h>
 #include <linux/hash.h>
@@ -34,7 +36,6 @@
 #include <linux/list.h>
 #include <linux/log2.h>
 #include <linux/memcomp.h>
-#include "memcomp/compat_6_1.h"
 #include <linux/mempolicy.h>
 #include <linux/mm.h>
 #include <linux/mmzone.h>
@@ -44,11 +45,15 @@
 #include <linux/memcontrol.h>
 #include <linux/numa.h>
 #include <linux/percpu.h>
+#include <linux/pid.h>
 #include <linux/preempt.h>
 #include <linux/printk.h>
+#include <linux/psi.h>
 #include <linux/rmap.h>
 #include <linux/scatterlist.h>
 #include <linux/sched/cputime.h>
+#include <linux/sched/signal.h>
+#include <linux/sched/mm.h>
 #include <linux/shrinker.h>
 #include <linux/slab.h>
 #include <linux/swap.h>
@@ -64,6 +69,7 @@
 #include <linux/zsmalloc.h>
 
 #include "swap.h"
+#include "memcomp/compat_6_1.h"
 #include "memcomp/fault_alloc.h"
 #include "internal.h"
 
@@ -465,6 +471,8 @@ struct memcomp_reclaim_ctx {
 	/* Serializes compression context use. */
 	struct mutex lock;
 	struct crypto_comp *tfm; /* Borrowed from the codec for this lease. */
+	struct zstd_ctx *zstd;
+	void *lz4_wrkmem;
 	u8 codec;
 	unsigned char *dst;
 	struct memcomp_ctx_timing_record timing;
@@ -577,6 +585,7 @@ static atomic64_t
 struct memcomp_decomp_ctx {
 	local_lock_t lock;
 	struct crypto_comp *tfm[MEMCOMP_CODEC_COUNT];
+	struct zstd_ctx *zstd;
 };
 
 static DEFINE_PER_CPU(struct memcomp_decomp_ctx, memcomp_decomp_ctxs) = {
@@ -2047,7 +2056,7 @@ memcomp_comp_ctx_background(enum memcomp_payload_mode mode,
  * region, and whose output is the plain zstd frame the entropy shadow
  * predictor is calibrated against.
  */
-static bool memcomp_driver_is_zstd(const char *driver)
+static bool memcomp_driver_allows_direct_staging(const char *driver)
 {
 	return !strcmp(driver, "zstd-generic") || !strcmp(driver, "lz4-generic");
 }
@@ -2060,7 +2069,7 @@ memcomp_staging_policy(enum memcomp_payload_mode mode,
 	return !IS_ENABLED(CONFIG_PREEMPT_RT) &&
 	       mode == MEMCOMP_PAYLOAD_MUST_SUCCEED &&
 	       source == MEMCOMP_RECLAIM_DIRECT && nr_pages == 1 &&
-	       memcomp_driver_is_zstd(driver);
+	       memcomp_driver_allows_direct_staging(driver);
 }
 
 /* Reserve a staging buffer for direct-reclaim compression. */
@@ -2530,10 +2539,6 @@ static int memcomp_decompress_payload(const void *src,
 		return 0;
 	}
 
-	/*
-	 * A compressed frame ends in its producer's codec ID, including
-	 * frames copied verbatim into packed swap or back by defrag.
-	 */
 	if (compressed_len < 2)
 		return -EIO;
 	codec = ((const u8 *)src)[--compressed_len];
@@ -2541,11 +2546,27 @@ static int memcomp_decompress_payload(const void *src,
 	    !smp_load_acquire(&memcomp_codecs[codec].ready))
 		return -EIO;
 
+#if IS_ENABLED(CONFIG_LZ4_DECOMPRESS)
+	if (codec == MEMCOMP_CODEC_LZ4) {
+		int out = LZ4_decompress_safe(src, dst, compressed_len,
+					      PAGE_SIZE);
+		return out == PAGE_SIZE ? 0 : -EIO;
+	}
+#endif
+
 	local_lock(&memcomp_decomp_ctxs.lock);
 	decomp_ctx = this_cpu_ptr(&memcomp_decomp_ctxs);
 	decompressed_len = PAGE_SIZE;
-	ret = crypto_comp_decompress(decomp_ctx->tfm[codec], src, compressed_len,
-				     dst, &decompressed_len);
+#if IS_BUILTIN(CONFIG_CRYPTO_ZSTD)
+	if (codec == MEMCOMP_CODEC_ZSTD && decomp_ctx->zstd)
+		ret = zstd_decoder_decompress(decomp_ctx->zstd, src,
+					      compressed_len, dst,
+					      &decompressed_len);
+	else
+#endif
+		ret = crypto_comp_decompress(decomp_ctx->tfm[codec], src,
+					     compressed_len, dst,
+					     &decompressed_len);
 	local_unlock(&memcomp_decomp_ctxs.lock);
 
 	if (ret)
@@ -3129,9 +3150,11 @@ memcomp_reclaim_ctx_get(unsigned int nr_pages,
 	ctx = memcomp_get_comp_ctx(mode, &miss, source);
 	if (ctx) {
 		driver = crypto_tfm_alg_driver_name(crypto_comp_tfm(ctx->tfm));
-		ctx->direct_staging =
-			memcomp_staging_policy(mode, source, nr_pages,
-					       driver);
+		ctx->direct_staging = (ctx->zstd || ctx->lz4_wrkmem) ?
+    (!IS_ENABLED(CONFIG_PREEMPT_RT) &&
+     mode == MEMCOMP_PAYLOAD_MUST_SUCCEED &&
+     source == MEMCOMP_RECLAIM_DIRECT && nr_pages == 1) :
+    memcomp_staging_policy(mode, source, nr_pages, driver);
 		if (ctx->borrowed)
 			memcomp_debug_add(nr_pages,
 					  &memcomp_reclaim_ctx_borrow_pages);
@@ -3167,7 +3190,6 @@ static int memcomp_alloc_raw_payload(u8 pool_idx, const void *src,
 					  struct memcomp_store_ctx *store)
 {
 	struct zs_pool *pool = memcomp_pools[pool_idx];
-	void *dst;
 	int ret;
 
 	ret = memcomp_payload_zs_malloc(pool, src_len, handle, allow_slow,
@@ -3175,17 +3197,7 @@ static int memcomp_alloc_raw_payload(u8 pool_idx, const void *src,
 	if (ret)
 		return ret;
 
-	dst = zs_map_object(pool, *handle, ZS_MM_WO);
-	if (!dst) {
-		zs_free(pool, *handle);
-#ifdef CONFIG_MEMCOMP_KUNIT_TEST
-		memcomp_kunit_async_free(pool, *handle);
-#endif
-		return -EIO;
-	}
-
-	memcpy(dst, src, src_len);
-	zs_unmap_object(pool, *handle);
+	zs_obj_write(pool, *handle, src, src_len);
 
 	*length = src_len;
 	return 0;
@@ -3325,6 +3337,28 @@ static bool memcomp_same_filled_plausible(const void *src,
 	       words[last / 2] == element && words[last] == element;
 }
 
+static int memcomp_compress_frame(struct memcomp_reclaim_ctx *ctx, u8 codec_id,
+				  const void *src, unsigned int src_len,
+				  void *dst, unsigned int *dst_len)
+{
+#if IS_ENABLED(CONFIG_LZ4_COMPRESS)
+	if (codec_id == MEMCOMP_CODEC_LZ4 && ctx->lz4_wrkmem) {
+		int out = LZ4_compress_fast_extState(ctx->lz4_wrkmem, src, dst,
+						     src_len, *dst_len, 1);
+		if (out <= 0)
+			return -E2BIG;
+		*dst_len = out;
+		return 0;
+	}
+#endif
+#if IS_BUILTIN(CONFIG_CRYPTO_ZSTD)
+	if (codec_id == MEMCOMP_CODEC_ZSTD && ctx->zstd)
+		return zstd_encoder_compress(ctx->zstd, src, src_len,
+					     dst, dst_len);
+#endif
+	return crypto_comp_compress(ctx->tfm, src, src_len, dst, dst_len);
+}
+
 static int
 memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 			       const void *src, unsigned int src_len,
@@ -3349,7 +3383,6 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 	u8 codec = ctx->codec; /* Snapshot before direct staging releases ctx. */
 	u8 target;
 	bool allow_slow;
-	void *dst;
 	int ret;
 
 	lockdep_assert_held(&ctx->lock);
@@ -3412,8 +3445,8 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 	ctx->kunit_compress_error = 0;
 	if (!ret)
 #endif
-		ret = crypto_comp_compress(ctx->tfm, src, src_len,
-					   compressed, &dst_len);
+		ret = memcomp_compress_frame(ctx, codec, src, src_len,
+                             compressed, &dst_len);
 	ret = memcomp_compress_result(ret, &dst_len, src_len);
 	if (!ret)
 		raw_reason = memcomp_payload_raw_reason(dst_len, src_len,
@@ -3428,13 +3461,11 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
 			margin = min(margin + 256U, MEMCOMP_ZSTD_MARGIN_MAX);
 
 		if (dst_len <= huge_class_size + margin) {
-			unsigned int ctx_idx = ctx - memcomp_comp_ctxs;
-			struct crypto_comp *zstd_tfm = memcomp_codecs[MEMCOMP_CODEC_ZSTD].enc[ctx_idx];
 
-			if (zstd_tfm && !strcmp(crypto_tfm_alg_driver_name(crypto_comp_tfm(zstd_tfm)), "zstd-generic")) {
+			if (ctx->zstd) {
 				unsigned int zstd_len = MEMCOMP_MAX_COMPRESSED_SIZE;
-				int zstd_ret = crypto_comp_compress(zstd_tfm, src, src_len,
-								    compressed, &zstd_len);
+				int zstd_ret = zstd_encoder_compress(ctx->zstd, src, src_len,
+                                         compressed, &zstd_len);
 				zstd_ret = memcomp_compress_result(zstd_ret, &zstd_len, src_len);
 				if (!zstd_ret &&
 				    memcomp_payload_raw_reason(zstd_len, src_len, huge_class_size) == MEMCOMP_RAW_NONE) {
@@ -3528,19 +3559,8 @@ have_payload:
 		return ret;
 	}
 
-	dst = zs_map_object(pool, *handle, ZS_MM_WO);
-	if (!dst) {
-		zs_free(pool, *handle);
-#ifdef CONFIG_MEMCOMP_KUNIT_TEST
-		memcomp_kunit_async_free(pool, *handle);
-#endif
-		memcomp_ctx_timing_phase_end(timing, timing_start,
-					     &timing->timing_zs_ns);
-		return -EIO;
-	}
-	memcpy(dst, compressed, dst_len - 1);
-	((u8 *)dst)[dst_len - 1] = codec;
-	zs_unmap_object(pool, *handle);
+	((u8 *)compressed)[dst_len - 1] = codec;
+	zs_obj_write(pool, *handle, compressed, dst_len);
 #ifdef CONFIG_MEMCOMP_KUNIT_TEST
 	/* Observe the supplied bytes only after the real object copy. */
 	if (precomp && compressed == precomp->buf && dst_len - 1 == precomp->len)
@@ -5258,6 +5278,10 @@ static void memcomp_destroy_comp_ctxs(void)
 	for (i = 0; i < memcomp_nr_comp_ctxs; i++) {
 		struct memcomp_reclaim_ctx *ctx = &memcomp_comp_ctxs[i];
 
+		zstd_encoder_free(ctx->zstd);
+		ctx->zstd = NULL;
+		kvfree(ctx->lz4_wrkmem);
+		ctx->lz4_wrkmem = NULL;
 		kfree(ctx->dst);
 		ctx->dst = NULL;
 	}
@@ -5289,6 +5313,10 @@ static void memcomp_discard_codec(enum memcomp_codec_id id)
 
 		crypto_free_comp(ctx->tfm[id]);
 		ctx->tfm[id] = NULL;
+		if (id == MEMCOMP_CODEC_ZSTD && ctx->zstd) {
+			zstd_decoder_free(ctx->zstd);
+			ctx->zstd = NULL;
+		}
 	}
 }
 
@@ -5298,12 +5326,19 @@ static int memcomp_alloc_decoders(enum memcomp_codec_id id)
 
 	for_each_possible_cpu(cpu) {
 		struct crypto_comp *tfm;
+		struct memcomp_decomp_ctx *dctx = &per_cpu(memcomp_decomp_ctxs, cpu);
 
 		tfm = crypto_alloc_comp(memcomp_codecs[id].name, 0, 0);
-
 		if (IS_ERR(tfm))
 			return PTR_ERR(tfm);
-		per_cpu(memcomp_decomp_ctxs, cpu).tfm[id] = tfm;
+		dctx->tfm[id] = tfm;
+
+		if (id == MEMCOMP_CODEC_ZSTD && !dctx->zstd) {
+			struct zstd_ctx *zctx = zstd_decoder_alloc();
+			if (IS_ERR(zctx))
+				return PTR_ERR(zctx);
+			dctx->zstd = zctx;
+		}
 	}
 	return 0;
 }
@@ -5351,6 +5386,12 @@ static void memcomp_destroy_pools(void)
 	}
 	memcomp_nr_pools = 0;
 }
+
+#ifdef CONFIG_MEMCOMP_PROACTIVE_CONTROLLER
+static void memcomp_proactive_start(void);
+#else
+static inline void memcomp_proactive_start(void) { }
+#endif
 
 /* Set everything up for memcomp_compressor and enable memcomp. */
 static int memcomp_start(void)
@@ -5418,6 +5459,31 @@ static int memcomp_start(void)
 			codec->enc[i] = NULL;
 			ret = -ENOMEM;
 			break;
+		}
+		if (IS_ENABLED(CONFIG_LZ4_COMPRESS)) {
+			ctx->lz4_wrkmem = kvmalloc(LZ4_MEM_COMPRESS, GFP_KERNEL);
+			if (!ctx->lz4_wrkmem) {
+				kfree(ctx->dst);
+				ctx->dst = NULL;
+				crypto_free_comp(codec->enc[i]);
+				codec->enc[i] = NULL;
+				ret = -ENOMEM;
+				break;
+			}
+		}
+		if (IS_BUILTIN(CONFIG_CRYPTO_ZSTD)) {
+			ctx->zstd = zstd_encoder_alloc();
+			if (IS_ERR(ctx->zstd)) {
+				ret = PTR_ERR(ctx->zstd);
+				ctx->zstd = NULL;
+				kvfree(ctx->lz4_wrkmem);
+				ctx->lz4_wrkmem = NULL;
+				kfree(ctx->dst);
+				ctx->dst = NULL;
+				crypto_free_comp(codec->enc[i]);
+				codec->enc[i] = NULL;
+				break;
+			}
 		}
 		memcomp_nr_comp_ctxs++;
 		__set_bit(i, &memcomp_comp_ctx_all);
@@ -5516,6 +5582,7 @@ static int memcomp_start(void)
 	smp_store_release(&memcomp_active_codec, id);
 	/* Make every initialized resource visible before enabling callers. */
 	smp_store_release(&memcomp_enabled, true);
+	memcomp_proactive_start();
 	pr_info("using %s\n", memcomp_compressor);
 
 	return 0;
@@ -5708,6 +5775,682 @@ out:
 	mutex_unlock(&memcomp_select_lock);
 	return ret ? (ssize_t)ret : (ssize_t)count;
 }
+
+#ifdef CONFIG_MEMCOMP_PROACTIVE_CONTROLLER
+/*
+ * Prototype kernel-side proactive reclaim controller.
+ *
+ */
+
+#define MEMCOMP_PC_LOW_PCT		8
+#define MEMCOMP_PC_HIGH_PCT		28
+#define MEMCOMP_PC_REQUEST_BYTES	(8UL << 20)
+#define MEMCOMP_PC_WINDOW		(60UL * HZ)
+#define MEMCOMP_PC_RETRY_DELAY		HZ
+#define MEMCOMP_PC_RETRY_WINDOW		(5UL * HZ)
+#define MEMCOMP_PC_POLL_INTERVAL		(5UL * HZ)
+#define MEMCOMP_PC_CPU_BUSY		2500UL
+#define MEMCOMP_PC_MEM_FULL		40UL
+#define MEMCOMP_PC_PSI_START		45UL
+#define MEMCOMP_PC_PSI_FIXED_1		1024UL
+#define MEMCOMP_PC_PSI_STOP		12UL
+#define MEMCOMP_PC_BACKOFF_DELAY	(5UL * 60UL * HZ)
+#define MEMCOMP_PC_AUTO_INTERVAL (90UL * HZ)
+#define MEMCOMP_PC_SCAN_LIMIT 512
+#define MEMCOMP_PC_TASK_LIMIT 256
+#define MEMCOMP_PC_MIN_ANON ((32UL << 20) >> PAGE_SHIFT)
+#define MEMCOMP_PC_MAX_ACTIONS		8
+#define MEMCOMP_PC_WINDOW_BYTES		(128UL << 20)
+
+enum memcomp_pc_owner {
+	MEMCOMP_PC_OWNER_NONE,
+	MEMCOMP_PC_OWNER_KERNEL,
+	MEMCOMP_PC_OWNER_ADDON,
+};
+
+static const char * const memcomp_pc_owner_names[] = {
+	[MEMCOMP_PC_OWNER_NONE] = "none",
+	[MEMCOMP_PC_OWNER_KERNEL] = "kernel",
+	[MEMCOMP_PC_OWNER_ADDON] = "addon",
+};
+
+enum memcomp_pc_state {
+	MEMCOMP_PC_DISABLED,
+	MEMCOMP_PC_SLEEPING,
+	MEMCOMP_PC_ARMED,
+	MEMCOMP_PC_RUNNING,
+	MEMCOMP_PC_COOLDOWN,
+	MEMCOMP_PC_BACKOFF,
+};
+
+static const char * const memcomp_pc_state_names[] = {
+	[MEMCOMP_PC_DISABLED] = "disabled",
+	[MEMCOMP_PC_SLEEPING] = "sleeping",
+	[MEMCOMP_PC_ARMED] = "armed",
+	[MEMCOMP_PC_RUNNING] = "running",
+	[MEMCOMP_PC_COOLDOWN] = "cooldown",
+	[MEMCOMP_PC_BACKOFF] = "backoff",
+};
+
+struct memcomp_proactive {
+	bool enabled;
+	bool armed;
+	bool force;
+	bool psi_active;
+	enum memcomp_pc_state state;
+	enum memcomp_pc_owner owner;
+	struct mem_cgroup *target;
+	int target_pid;
+	unsigned long window_start;
+	unsigned long next_action;
+	unsigned long pressure_until;
+	unsigned int window_actions;
+	u64 window_requested_pages;
+	u64 window_reclaimed_pages;
+};
+
+static DEFINE_MUTEX(memcomp_pc_lock);
+static struct memcomp_proactive memcomp_pc = {
+	.enabled = true,
+	.armed = true,
+	.state = MEMCOMP_PC_SLEEPING,
+	.owner = MEMCOMP_PC_OWNER_KERNEL,
+};
+static atomic64_t memcomp_pc_requests = ATOMIC64_INIT(0);
+static atomic64_t memcomp_pc_requested_pages = ATOMIC64_INIT(0);
+static atomic64_t memcomp_pc_reclaimed_pages = ATOMIC64_INIT(0);
+static atomic64_t memcomp_pc_failures = ATOMIC64_INIT(0);
+static atomic64_t memcomp_pc_skipped_high = ATOMIC64_INIT(0);
+static atomic64_t memcomp_pc_skipped_budget = ATOMIC64_INIT(0);
+static atomic64_t memcomp_pc_skipped_cooldown = ATOMIC64_INIT(0);
+static atomic64_t memcomp_pc_work_runs = ATOMIC64_INIT(0);
+static atomic64_t memcomp_pc_selection_attempts = ATOMIC64_INIT(0);
+static atomic64_t memcomp_pc_scan_truncated = ATOMIC64_INIT(0);
+static atomic64_t memcomp_pc_worker_ns = ATOMIC64_INIT(0);
+static atomic64_t memcomp_pc_psi_cpu = ATOMIC64_INIT(0);
+static atomic64_t memcomp_pc_psi_mem_full = ATOMIC64_INIT(0);
+static atomic64_t memcomp_pc_psi_skipped = ATOMIC64_INIT(0);
+static atomic_t memcomp_pc_pressure_event = ATOMIC_INIT(0);
+
+static void memcomp_proactive_work(struct work_struct *work);
+static DECLARE_DELAYED_WORK(memcomp_pc_work, memcomp_proactive_work);
+
+#ifdef CONFIG_PSI
+static unsigned long memcomp_pc_psi_avg(enum psi_res res, bool full,
+					 unsigned int window)
+{
+	unsigned long avg;
+	int index = res * 2 + full;
+
+	mutex_lock(&psi_system.avgs_lock);
+	avg = psi_system.avg[index][window == 10 ? 0 : window == 60 ? 1 : 2];
+	mutex_unlock(&psi_system.avgs_lock);
+
+	return div_u64((u64)avg * 100, MEMCOMP_PC_PSI_FIXED_1);
+}
+
+static bool memcomp_pc_pressure_allowed(bool below_low, unsigned long available_pct)
+{
+	unsigned long cpu, mem_full, mem_some60;
+
+	cpu = memcomp_pc_psi_avg(PSI_CPU, false, 10);
+	atomic64_set(&memcomp_pc_psi_cpu, cpu);
+	if (cpu >= MEMCOMP_PC_CPU_BUSY) {
+		memcomp_pc.psi_active = false;
+		atomic64_inc(&memcomp_pc_psi_skipped);
+		return false;
+	}
+	mem_full = memcomp_pc_psi_avg(PSI_MEM, true, 10);
+	atomic64_set(&memcomp_pc_psi_mem_full, mem_full);
+	if (mem_full >= MEMCOMP_PC_MEM_FULL) {
+		memcomp_pc.psi_active = false;
+		atomic64_inc(&memcomp_pc_psi_skipped);
+		return false;
+	}
+
+	mem_some60 = memcomp_pc_psi_avg(PSI_MEM, false, 60);
+	if (memcomp_pc.psi_active) {
+		if (available_pct >= MEMCOMP_PC_HIGH_PCT ||
+		    (!below_low && mem_some60 <= MEMCOMP_PC_PSI_STOP)) {
+			memcomp_pc.psi_active = false;
+			return false;
+		}
+		return true;
+	}
+
+	if (!below_low && available_pct > MEMCOMP_PC_LOW_PCT &&
+	    mem_some60 < MEMCOMP_PC_PSI_START)
+		return false;
+
+	memcomp_pc.psi_active = true;
+	return true;
+}
+#else
+static bool memcomp_pc_pressure_allowed(bool below_low, unsigned long available_pct)
+{
+	return true;
+}
+#endif
+
+static bool memcomp_pc_above_high(void)
+{
+	long available = si_mem_available();
+	unsigned long total = totalram_pages();
+
+	if (available <= 0 || !total)
+		return false;
+	return (u64)available * 100 >= (u64)total * MEMCOMP_PC_HIGH_PCT;
+}
+
+static bool memcomp_pc_below_low(void)
+{
+	long available = si_mem_available();
+	unsigned long total = totalram_pages();
+
+	if (available <= 0 || !total)
+		return false;
+	return (u64)available * 100 < (u64)total * MEMCOMP_PC_LOW_PCT;
+}
+
+static bool memcomp_pc_uid_group(struct mem_cgroup *memcg)
+{
+	struct cgroup *group = memcg->css.cgroup;
+	struct cgroup *parent = cgroup_parent(group);
+	char name[32];
+	unsigned int uid;
+
+	if (!parent || !cgroup_parent(parent) ||
+	    cgroup_parent(cgroup_parent(parent)))
+		return false;
+	if (cgroup_name(parent, name, sizeof(name)) != 4 || strcmp(name, "apps"))
+		return false;
+	if (cgroup_name(group, name, sizeof(name)) >= sizeof(name) ||
+	    strncmp(name, "uid_", 4) || kstrtouint(name + 4, 10, &uid))
+		return false;
+	return uid >= 10000;
+}
+
+static bool memcomp_pc_background(struct mem_cgroup *root)
+{
+	struct mem_cgroup *memcg = NULL;
+	unsigned int groups = 0, tasks = 0;
+
+	while ((memcg = mem_cgroup_iter(root, memcg, NULL))) {
+		struct css_task_iter iter;
+		struct task_struct *task;
+		bool allowed = true;
+
+		if (++groups > MEMCOMP_PC_TASK_LIMIT)
+			goto reject;
+		css_task_iter_start(&memcg->css, CSS_TASK_ITER_PROCS, &iter);
+		while ((task = css_task_iter_next(&iter))) {
+			if (++tasks > MEMCOMP_PC_TASK_LIMIT ||
+			    READ_ONCE(task->signal->oom_score_adj) < 900) {
+				allowed = false;
+				break;
+			}
+		}
+		css_task_iter_end(&iter);
+		if (!allowed)
+			goto reject;
+	}
+	return tasks != 0;
+
+reject:
+	mem_cgroup_iter_break(root, memcg);
+	return false;
+}
+
+static struct mem_cgroup *memcomp_pc_select(void)
+{
+	struct mem_cgroup *memcg = NULL, *best = NULL;
+	unsigned int scanned = 0;
+	unsigned long best_cold = 0;
+
+	atomic64_inc(&memcomp_pc_selection_attempts);
+	if (!cgroup_subsys_on_dfl(memory_cgrp_subsys))
+		return NULL;
+	mem_cgroup_flush_stats_ratelimited();
+	while ((memcg = mem_cgroup_iter(NULL, memcg, NULL))) {
+		unsigned long cold, anon;
+
+		if (!mem_cgroup_online(memcg) || !memcomp_pc_uid_group(memcg))
+			continue;
+		if (++scanned > MEMCOMP_PC_SCAN_LIMIT) {
+			atomic64_inc(&memcomp_pc_scan_truncated);
+			mem_cgroup_iter_break(NULL, memcg);
+			break;
+		}
+		anon = memcg_page_state(memcg, NR_ANON_MAPPED);
+		cold = memcg_page_state(memcg, NR_INACTIVE_ANON);
+		if (anon < MEMCOMP_PC_MIN_ANON || cold < anon / 2 ||
+		    cold <= best_cold || !memcomp_pc_background(memcg) ||
+		    !mem_cgroup_tryget(memcg))
+			continue;
+		if (best)
+			mem_cgroup_put(best);
+		best = memcg;
+		best_cold = cold;
+	}
+	return best;
+}
+
+static void memcomp_proactive_work(struct work_struct *work)
+{
+	struct mem_cgroup *memcg = NULL;
+	struct mem_cgroup *drop = NULL;
+	unsigned long nr_pages = MEMCOMP_PC_REQUEST_BYTES >> PAGE_SHIFT;
+	unsigned long reclaimed;
+	unsigned long now;
+	unsigned long retry_delay = 0;
+	bool reschedule = false, automatic;
+	u64 cpu_start = task_sched_runtime(current);
+
+	atomic64_inc(&memcomp_pc_work_runs);
+	mutex_lock(&memcomp_pc_lock);
+	automatic = !memcomp_pc.target;
+	if (atomic_xchg(&memcomp_pc_pressure_event, 0))
+		memcomp_pc.pressure_until = jiffies + MEMCOMP_PC_RETRY_WINDOW;
+	if (!memcomp_pc.enabled) {
+		memcomp_pc.state = memcomp_pc.enabled ?
+			MEMCOMP_PC_SLEEPING : MEMCOMP_PC_DISABLED;
+		goto out;
+	}
+	if (!automatic && !mem_cgroup_online(memcomp_pc.target)) {
+		drop = memcomp_pc.target;
+		memcomp_pc.target = NULL;
+		memcomp_pc.target_pid = 0;
+		memcomp_pc.armed = true;
+		memcomp_pc.state = MEMCOMP_PC_SLEEPING;
+		goto out;
+	}
+	if (!memcomp_pc.force) {
+		long available = si_mem_available();
+		unsigned long total = totalram_pages();
+		unsigned long available_pct = available > 0 && total ?
+			(u64)available * 100 / total : 0;
+		bool below_low = memcomp_pc_below_low();
+
+		if (memcomp_pc_above_high()) {
+			memcomp_pc.psi_active = false;
+			atomic64_inc(&memcomp_pc_skipped_high);
+			memcomp_pc.state = MEMCOMP_PC_SLEEPING;
+			if (memcomp_pc.pressure_until &&
+			    time_before(jiffies, memcomp_pc.pressure_until)) {
+				reschedule = true;
+				retry_delay = MEMCOMP_PC_RETRY_DELAY;
+			} else {
+				memcomp_pc.pressure_until = 0;
+			}
+			goto out;
+		}
+		if (!memcomp_pc_pressure_allowed(below_low, available_pct)) {
+			memcomp_pc.state = MEMCOMP_PC_SLEEPING;
+			goto out;
+		}
+		if (!below_low) {
+			memcomp_pc.state = MEMCOMP_PC_SLEEPING;
+			if (memcomp_pc.pressure_until &&
+			    time_before(jiffies, memcomp_pc.pressure_until)) {
+				reschedule = true;
+				retry_delay = MEMCOMP_PC_RETRY_DELAY;
+			} else {
+				memcomp_pc.pressure_until = 0;
+			}
+			goto out;
+		}
+	}
+
+	now = jiffies;
+	if (memcomp_pc.next_action &&
+	    time_before(now, memcomp_pc.next_action)) {
+		atomic64_inc(&memcomp_pc_skipped_cooldown);
+		memcomp_pc.state = MEMCOMP_PC_COOLDOWN;
+		goto out;
+	}
+	if (!memcomp_pc.window_start ||
+	    time_after_eq(now, memcomp_pc.window_start + MEMCOMP_PC_WINDOW)) {
+		memcomp_pc.window_start = now;
+		memcomp_pc.window_actions = 0;
+		memcomp_pc.window_requested_pages = 0;
+		memcomp_pc.window_reclaimed_pages = 0;
+	}
+	if (memcomp_pc.window_actions >= MEMCOMP_PC_MAX_ACTIONS ||
+	    memcomp_pc.window_reclaimed_pages >=
+		    (MEMCOMP_PC_WINDOW_BYTES >> PAGE_SHIFT)) {
+		atomic64_inc(&memcomp_pc_skipped_budget);
+		memcomp_pc.next_action = memcomp_pc.window_start +
+			MEMCOMP_PC_WINDOW;
+		memcomp_pc.state = MEMCOMP_PC_COOLDOWN;
+		goto out;
+	}
+
+	if (automatic) {
+		memcg = memcomp_pc_select();
+		if (!memcg)
+			goto no_candidate;
+		if (!mem_cgroup_online(memcg) || !memcomp_pc_background(memcg)) {
+			mem_cgroup_put(memcg);
+			goto no_candidate;
+		}
+	} else {
+		memcg = memcomp_pc.target;
+	}
+	if (!automatic && !mem_cgroup_tryget(memcg)) {
+		memcg = NULL;
+		drop = memcomp_pc.target;
+		memcomp_pc.target = NULL;
+		memcomp_pc.target_pid = 0;
+		memcomp_pc.armed = true;
+		memcomp_pc.state = MEMCOMP_PC_SLEEPING;
+		goto out;
+	}
+
+	memcomp_pc.force = false;
+	memcomp_pc.state = MEMCOMP_PC_RUNNING;
+	memcomp_pc.window_actions++;
+	memcomp_pc.window_requested_pages += nr_pages;
+	atomic64_inc(&memcomp_pc_requests);
+	atomic64_add(nr_pages, &memcomp_pc_requested_pages);
+	mutex_unlock(&memcomp_pc_lock);
+
+	reclaimed = try_to_free_mem_cgroup_pages(memcg, nr_pages, GFP_KERNEL,
+			MEMCG_RECLAIM_PROACTIVE | MEMCG_RECLAIM_MAY_SWAP);
+	mem_cgroup_put(memcg);
+
+	mutex_lock(&memcomp_pc_lock);
+	memcomp_pc.window_reclaimed_pages += reclaimed;
+	atomic64_add(reclaimed, &memcomp_pc_reclaimed_pages);
+	if (!memcomp_pc.enabled) {
+		memcomp_pc.state = MEMCOMP_PC_DISABLED;
+	} else if (reclaimed) {
+		memcomp_pc.next_action = jiffies + (automatic ?
+			MEMCOMP_PC_AUTO_INTERVAL : MEMCOMP_PC_RETRY_DELAY);
+		memcomp_pc.state = MEMCOMP_PC_ARMED;
+		reschedule = !automatic && !memcomp_pc_above_high();
+		retry_delay = MEMCOMP_PC_RETRY_DELAY;
+	} else {
+		atomic64_inc(&memcomp_pc_failures);
+		memcomp_pc.next_action = jiffies + MEMCOMP_PC_BACKOFF_DELAY;
+		memcomp_pc.state = MEMCOMP_PC_BACKOFF;
+	}
+
+	goto out;
+
+no_candidate:
+	memcomp_pc.next_action = jiffies + MEMCOMP_PC_RETRY_DELAY;
+	memcomp_pc.state = MEMCOMP_PC_SLEEPING;
+out:
+	if (memcomp_pc.enabled && !reschedule) {
+		reschedule = true;
+		retry_delay = MEMCOMP_PC_POLL_INTERVAL;
+	}
+	mutex_unlock(&memcomp_pc_lock);
+	atomic64_add(task_sched_runtime(current) - cpu_start, &memcomp_pc_worker_ns);
+	if (drop)
+		mem_cgroup_put(drop);
+	if (reschedule)
+		schedule_delayed_work(&memcomp_pc_work, retry_delay);
+}
+
+void memcomp_proactive_notify(void)
+{
+	if (!READ_ONCE(memcomp_pc.armed) || !memcomp_is_enabled())
+		return;
+	if (atomic_xchg(&memcomp_pc_pressure_event, 1))
+		return;
+	mod_delayed_work(system_wq, &memcomp_pc_work, 0);
+}
+
+static ssize_t proactive_enabled_show(struct kobject *kobj,
+				      struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(memcomp_pc.enabled));
+}
+
+static ssize_t proactive_enabled_store(struct kobject *kobj,
+				       struct kobj_attribute *attr,
+				       const char *buf, size_t count)
+{
+	bool enabled;
+
+	if (kstrtobool(buf, &enabled))
+		return -EINVAL;
+
+	mutex_lock(&memcomp_pc_lock);
+	if (enabled && memcomp_pc.owner != MEMCOMP_PC_OWNER_KERNEL) {
+		mutex_unlock(&memcomp_pc_lock);
+		return -EPERM;
+	}
+	memcomp_pc.enabled = enabled;
+	memcomp_pc.force = false;
+	memcomp_pc.psi_active = false;
+	memcomp_pc.next_action = 0;
+	memcomp_pc.pressure_until = 0;
+	atomic_set(&memcomp_pc_pressure_event, 0);
+	memcomp_pc.armed = enabled;
+	memcomp_pc.state = enabled ?
+		(memcomp_pc.target ? MEMCOMP_PC_ARMED : MEMCOMP_PC_SLEEPING) :
+		MEMCOMP_PC_DISABLED;
+	mutex_unlock(&memcomp_pc_lock);
+
+	if (enabled) {
+		if (READ_ONCE(memcomp_pc.armed))
+			mod_delayed_work(system_wq, &memcomp_pc_work, 0);
+	} else {
+		cancel_delayed_work_sync(&memcomp_pc_work);
+	}
+	return count;
+}
+
+static ssize_t proactive_owner_show(struct kobject *kobj,
+				    struct kobj_attribute *attr, char *buf)
+{
+	enum memcomp_pc_owner owner;
+
+	mutex_lock(&memcomp_pc_lock);
+	owner = memcomp_pc.owner;
+	mutex_unlock(&memcomp_pc_lock);
+	return sysfs_emit(buf, "%s\n", memcomp_pc_owner_names[owner]);
+}
+
+static ssize_t proactive_owner_store(struct kobject *kobj,
+					     struct kobj_attribute *attr,
+					     const char *buf, size_t count)
+{
+	enum memcomp_pc_owner requested;
+
+	if (sysfs_streq(buf, "none"))
+		requested = MEMCOMP_PC_OWNER_NONE;
+	else if (sysfs_streq(buf, "kernel"))
+		requested = MEMCOMP_PC_OWNER_KERNEL;
+	else if (sysfs_streq(buf, "addon"))
+		requested = MEMCOMP_PC_OWNER_ADDON;
+	else
+		return -EINVAL;
+
+	mutex_lock(&memcomp_pc_lock);
+	if (requested == memcomp_pc.owner)
+		goto out;
+	if (memcomp_pc.owner != MEMCOMP_PC_OWNER_NONE &&
+	    requested != MEMCOMP_PC_OWNER_NONE) {
+		mutex_unlock(&memcomp_pc_lock);
+		return -EBUSY;
+	}
+	if (requested == MEMCOMP_PC_OWNER_NONE &&
+	    (memcomp_pc.enabled || memcomp_pc.target)) {
+		mutex_unlock(&memcomp_pc_lock);
+		return -EBUSY;
+	}
+	memcomp_pc.owner = requested;
+	memcomp_pc.psi_active = false;
+out:
+	mutex_unlock(&memcomp_pc_lock);
+	return count;
+}
+
+static ssize_t proactive_state_show(struct kobject *kobj,
+				    struct kobj_attribute *attr, char *buf)
+{
+	enum memcomp_pc_state state;
+
+	mutex_lock(&memcomp_pc_lock);
+	state = memcomp_pc.state;
+	mutex_unlock(&memcomp_pc_lock);
+	if (state >= ARRAY_SIZE(memcomp_pc_state_names))
+		state = MEMCOMP_PC_DISABLED;
+	return sysfs_emit(buf, "%s\n", memcomp_pc_state_names[state]);
+}
+
+static ssize_t proactive_target_pid_show(struct kobject *kobj,
+					 struct kobj_attribute *attr, char *buf)
+{
+	int pid;
+
+	mutex_lock(&memcomp_pc_lock);
+	pid = memcomp_pc.target_pid;
+	mutex_unlock(&memcomp_pc_lock);
+	return sysfs_emit(buf, "%d\n", pid);
+}
+
+static ssize_t proactive_target_pid_store(struct kobject *kobj,
+					  struct kobj_attribute *attr,
+					  const char *buf, size_t count)
+{
+	struct mem_cgroup *memcg = NULL;
+	struct mem_cgroup *old = NULL;
+	struct task_struct *task;
+	struct mm_struct *mm;
+	int pid;
+
+	if (kstrtoint(buf, 0, &pid))
+		return -EINVAL;
+	if (pid) {
+		task = find_get_task_by_vpid(pid);
+		if (!task)
+			return -ESRCH;
+		mm = get_task_mm(task);
+		put_task_struct(task);
+		if (!mm)
+			return -EINVAL;
+		memcg = get_mem_cgroup_from_mm(mm);
+		mmput(mm);
+		if (!memcg)
+			return -ESRCH;
+		if (mem_cgroup_is_root(memcg)) {
+			mem_cgroup_put(memcg);
+			return -EINVAL;
+		}
+	}
+
+	mutex_lock(&memcomp_pc_lock);
+	if (pid && memcomp_pc.owner != MEMCOMP_PC_OWNER_KERNEL) {
+		mutex_unlock(&memcomp_pc_lock);
+		mem_cgroup_put(memcg);
+		return -EPERM;
+	}
+	old = memcomp_pc.target;
+	memcomp_pc.target = memcg;
+	memcomp_pc.target_pid = pid;
+	memcomp_pc.force = false;
+	memcomp_pc.next_action = 0;
+	memcomp_pc.pressure_until = 0;
+	atomic_set(&memcomp_pc_pressure_event, 0);
+	memcomp_pc.armed = memcomp_pc.enabled;
+	memcomp_pc.state = memcomp_pc.enabled ?
+		(memcg ? MEMCOMP_PC_ARMED : MEMCOMP_PC_SLEEPING) :
+		MEMCOMP_PC_DISABLED;
+	mutex_unlock(&memcomp_pc_lock);
+	if (old)
+		mem_cgroup_put(old);
+	if (READ_ONCE(memcomp_pc.armed))
+		mod_delayed_work(system_wq, &memcomp_pc_work, 0);
+	return count;
+}
+
+static ssize_t proactive_kick_store(struct kobject *kobj,
+				    struct kobj_attribute *attr,
+				    const char *buf, size_t count)
+{
+	bool kick;
+
+	if (kstrtobool(buf, &kick))
+		return -EINVAL;
+	if (kick) {
+		mutex_lock(&memcomp_pc_lock);
+		if (memcomp_pc.owner != MEMCOMP_PC_OWNER_KERNEL) {
+			mutex_unlock(&memcomp_pc_lock);
+			return -EPERM;
+		}
+		if (!memcomp_pc.enabled || !memcomp_pc.target) {
+			mutex_unlock(&memcomp_pc_lock);
+			return -EINVAL;
+		}
+		memcomp_pc.armed = true;
+		memcomp_pc.force = true;
+		memcomp_pc.next_action = 0;
+		memcomp_pc.state = MEMCOMP_PC_ARMED;
+		mutex_unlock(&memcomp_pc_lock);
+		mod_delayed_work(system_wq, &memcomp_pc_work, 0);
+	}
+	return count;
+}
+
+static ssize_t proactive_stats_show(struct kobject *kobj,
+				    struct kobj_attribute *attr, char *buf)
+{
+	unsigned int actions;
+	u64 requested_pages;
+	u64 reclaimed_pages;
+
+	mutex_lock(&memcomp_pc_lock);
+	actions = memcomp_pc.window_actions;
+	requested_pages = memcomp_pc.window_requested_pages;
+	reclaimed_pages = memcomp_pc.window_reclaimed_pages;
+	mutex_unlock(&memcomp_pc_lock);
+
+	return sysfs_emit(buf,
+		"requests %llu\n"
+		"requested_pages %llu\n"
+		"reclaimed_pages %llu\n"
+		"failures %llu\n"
+		"skipped_high %llu\n"
+		"skipped_budget %llu\n"
+		"skipped_cooldown %llu\n"
+		"work_runs %llu\n"
+		"selection_attempts %llu\n"
+		"scan_truncated %llu\n"
+		"worker_cpu_ns %llu\n"
+		"psi_cpu_some10 %llu\n"
+		"psi_mem_full10 %llu\n"
+		"psi_skipped %llu\n"
+		"window_actions %u\n"
+		"window_requested_pages %llu\n"
+		"window_reclaimed_pages %llu\n",
+		(u64)atomic64_read(&memcomp_pc_requests),
+		(u64)atomic64_read(&memcomp_pc_requested_pages),
+		(u64)atomic64_read(&memcomp_pc_reclaimed_pages),
+		(u64)atomic64_read(&memcomp_pc_failures),
+		(u64)atomic64_read(&memcomp_pc_skipped_high),
+		(u64)atomic64_read(&memcomp_pc_skipped_budget),
+		(u64)atomic64_read(&memcomp_pc_skipped_cooldown),
+		(u64)atomic64_read(&memcomp_pc_work_runs),
+		(u64)atomic64_read(&memcomp_pc_selection_attempts),
+		(u64)atomic64_read(&memcomp_pc_scan_truncated),
+		(u64)atomic64_read(&memcomp_pc_worker_ns),
+		(u64)atomic64_read(&memcomp_pc_psi_cpu),
+		(u64)atomic64_read(&memcomp_pc_psi_mem_full),
+		(u64)atomic64_read(&memcomp_pc_psi_skipped),
+		actions, requested_pages, reclaimed_pages);
+}
+
+static void memcomp_proactive_start(void)
+{
+	if (READ_ONCE(memcomp_pc.armed))
+		schedule_delayed_work(&memcomp_pc_work, MEMCOMP_PC_POLL_INTERVAL);
+}
+
+#endif
 
 #ifdef CONFIG_MEMCOMP_DEBUG_STATS
 /* The span upkeep part of execution_events, appended at @len. */
@@ -6327,6 +7070,20 @@ static ssize_t admission_events_show(struct kobject *kobj,
 
 static struct kobj_attribute stat_attr = __ATTR_RO(stat);
 static struct kobj_attribute compressor_attr = __ATTR_RW(compressor);
+#ifdef CONFIG_MEMCOMP_PROACTIVE_CONTROLLER
+static struct kobj_attribute proactive_enabled_attr =
+	__ATTR_RW(proactive_enabled);
+static struct kobj_attribute proactive_owner_attr =
+	__ATTR_RW(proactive_owner);
+static struct kobj_attribute proactive_state_attr =
+	__ATTR_RO(proactive_state);
+static struct kobj_attribute proactive_target_pid_attr =
+	__ATTR_RW(proactive_target_pid);
+static struct kobj_attribute proactive_kick_attr =
+	__ATTR(proactive_kick, 0200, NULL, proactive_kick_store);
+static struct kobj_attribute proactive_stats_attr =
+	__ATTR_RO(proactive_stats);
+#endif
 #ifdef CONFIG_MEMCOMP_DEBUG_STATS
 static struct kobj_attribute placement_events_attr =
 	__ATTR_RO(placement_events);
@@ -6344,6 +7101,14 @@ static struct kobj_attribute execution_events_attr =
 static struct attribute *memcomp_attrs[] = {
 	&stat_attr.attr,
 	&compressor_attr.attr,
+#ifdef CONFIG_MEMCOMP_PROACTIVE_CONTROLLER
+	&proactive_enabled_attr.attr,
+	&proactive_owner_attr.attr,
+	&proactive_state_attr.attr,
+	&proactive_target_pid_attr.attr,
+	&proactive_kick_attr.attr,
+	&proactive_stats_attr.attr,
+#endif
 #ifdef CONFIG_MEMCOMP_DEBUG_STATS
 	&placement_events_attr.attr,
 	&packed_swap_events_attr.attr,
