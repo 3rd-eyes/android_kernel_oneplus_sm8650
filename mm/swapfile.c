@@ -15,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/kernel_stat.h>
 #include <linux/swap.h>
+#include <linux/memcomp.h>
 #include <linux/vmalloc.h>
 #include <linux/pagemap.h>
 #include <linux/namei.h>
@@ -2495,6 +2496,8 @@ SYSCALL_DEFINE1(swapoff, const char __user *, specialfile)
 	spin_unlock(&swap_lock);
 
 	disable_swap_slots_cache_lock();
+	
+	memcomp_swapoff(p->type);
 
 	set_current_oom_origin();
 	err = try_to_unuse(p->type);
